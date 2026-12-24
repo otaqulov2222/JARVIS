@@ -1,0 +1,22 @@
+{
+  "version": "1.0-human",
+  "recordingDir": "C:\\Users\\VAKSINA\\.jarvis\\voice-benchmark\\human",
+  "description": "15 approved real human Uzbek commands for local sequential A/B benchmarking of whisper-base-uzbek, whisper-small-uzbek, and whisper-medium-uzbek. Repeat difficult phrases up to 3 times.",
+  "commands": [
+    { "id": "h01", "reference": "Salom JARVIS.", "category": "greeting", "expectedIntent": "greeting", "expectedEntities": ["JARVIS"], "maxTakes": 3, "difficult": true },
+    { "id": "h02", "reference": "Assalomu alaykum, JARVIS.", "category": "greeting", "expectedIntent": "greeting", "expectedEntities": ["JARVIS"], "maxTakes": 3, "difficult": true },
+    { "id": "h03", "reference": "Telegramni och.", "category": "app_open", "expectedIntent": "open_resource", "expectedEntities": ["Telegram"], "maxTakes": 2, "difficult": false },
+    { "id": "h04", "reference": "Antigravity dasturini och.", "category": "app_open", "expectedIntent": "open_resource", "expectedEntities": ["Antigravity"], "maxTakes": 3, "difficult": true },
+    { "id": "h05", "reference": "Cursor orqali mana shu promptni yubor.", "category": "mixed_it", "expectedIntent": null, "expectedEntities": ["Cursor"], "maxTakes": 3, "difficult": true },
+    { "id": "h06", "reference": "Kompyuterimning xotirasini tekshir.", "category": "system_inspect", "expectedIntent": "system_inspect", "expectedEntities": [], "maxTakes": 2, "difficult": false },
+    { "id": "h07", "reference": "Chrome brauzerini och.", "category": "app_open", "expectedIntent": "open_resource", "expectedEntities": ["Chrome"], "maxTakes": 3, "difficult": true },
+    { "id": "h08", "reference": "Microsoft Edge dasturini och.", "category": "app_open", "expectedIntent": "open_resource", "expectedEntities": ["Edge"], "maxTakes": 2, "difficult": false },
+    { "id": "h09", "reference": "Excel dasturini ochib yangi jadval yarat.", "category": "mixed_it", "expectedIntent": "open_resource", "expectedEntities": ["Excel"], "maxTakes": 2, "difficult": false },
+    { "id": "h10", "reference": "Ish stolimdagi PDF fayllarni top.", "category": "file_lookup", "expectedIntent": "file_lookup", "expectedEntities": [], "maxTakes": 2, "difficult": false },
+    { "id": "h11", "reference": "Antigravity dasturini och va VaksinaMed loyihasini top.", "category": "multi_step", "expectedIntent": "file_lookup", "expectedEntities": ["Antigravity", "VaksinaMed"], "maxTakes": 3, "difficult": true },
+    { "id": "h12", "reference": "Menga bugungi ob-havo haqida ma'lumot ber.", "category": "conversation", "expectedIntent": "conversation", "expectedEntities": [], "maxTakes": 2, "difficult": false },
+    { "id": "h13", "reference": "Men hozir bandman, keyingi buyruqni kut.", "category": "control", "expectedIntent": "conversation", "expectedEntities": [], "maxTakes": 2, "difficult": false },
+    { "id": "h14", "reference": "To'xta, gapirishni bas qil.", "category": "control", "expectedIntent": "stop_speaking", "expectedEntities": [], "maxTakes": 2, "difficult": false },
+    { "id": "h15", "reference": "Desktop ichidan 2026-yil yakuniy hisobotini top.", "category": "file_lookup", "expectedIntent": "file_lookup", "expectedEntities": [], "maxTakes": 3, "difficult": true }
+  ]
+}

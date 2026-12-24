@@ -1,0 +1,26 @@
+{
+  "version": "2.2-voice-quality",
+  "note": "Owner-approved real human Uzbek speech benchmark manifest. Audio files are NOT committed and must live strictly under C:\\Users\\VAKSINA\\.jarvis\\voice-benchmark\\ with explicit owner consent. Generated TTS audio must NEVER be counted as real human speech accuracy.",
+  "status": "AWAITING_OWNER_RECORDINGS",
+  "metricsToRecord": [
+    "WER",
+    "CER",
+    "intentAccuracy",
+    "entityAccuracy",
+    "falseTranscriptRate",
+    "noSpeechDetectionRate",
+    "endToEndCommandAccuracy"
+  ],
+  "cases": [
+    { "id": "hr_01", "category": "natural_greeting", "expectedText": "Assalomu alaykum, JARVIS.", "expectedIntent": "conversation", "expectedEntities": ["JARVIS"], "audioFile": null, "recordedBy": "owner", "noiseLevel": "quiet" },
+    { "id": "hr_02", "category": "system_command", "expectedText": "Kompyuterimning xotirasini tekshir.", "expectedIntent": "system_inspect", "expectedEntities": [], "audioFile": null, "recordedBy": "owner", "noiseLevel": "quiet" },
+    { "id": "hr_03", "category": "mixed_app_open", "expectedText": "JARVIS, Chrome dasturini och.", "expectedIntent": "open_resource", "expectedEntities": ["JARVIS", "Chrome"], "audioFile": null, "recordedBy": "owner", "noiseLevel": "quiet" },
+    { "id": "hr_04", "category": "long_multi_step", "expectedText": "Antigravity dasturini och va VaksinaMed loyihasini top.", "expectedIntent": "file_lookup", "expectedEntities": ["Antigravity", "VaksinaMed"], "audioFile": null, "recordedBy": "owner", "noiseLevel": "quiet" },
+    { "id": "hr_05", "category": "colloquial_weather", "expectedText": "Menga bugungi ob-havo haqida ma'lumot ber.", "expectedIntent": "conversation", "expectedEntities": [], "audioFile": null, "recordedBy": "owner", "noiseLevel": "quiet" },
+    { "id": "hr_06", "category": "standby_control", "expectedText": "Men hozir bandman, keyingi buyruqni kut.", "expectedIntent": "conversation", "expectedEntities": [], "audioFile": null, "recordedBy": "owner", "noiseLevel": "quiet" },
+    { "id": "hr_07", "category": "file_search_uz", "expectedText": "Ish stolimdagi PDF fayllarni top.", "expectedIntent": "file_lookup", "expectedEntities": [], "audioFile": null, "recordedBy": "owner", "noiseLevel": "quiet" },
+    { "id": "hr_08", "category": "mixed_telegram", "expectedText": "Telegram dasturini och.", "expectedIntent": "open_resource", "expectedEntities": ["Telegram"], "audioFile": null, "recordedBy": "owner", "noiseLevel": "quiet" },
+    { "id": "hr_09", "category": "noisy_command", "expectedText": "JARVIS, tizim holatini tekshir.", "expectedIntent": "system_inspect", "expectedEntities": ["JARVIS"], "audioFile": null, "recordedBy": "owner", "noiseLevel": "noisy" },
+    { "id": "hr_10", "category": "silence_negative", "expectedText": "", "expectedIntent": "no_speech", "expectedEntities": [], "audioFile": null, "recordedBy": "owner", "noiseLevel": "ambient_silence" }
+  ]
+}

@@ -1,0 +1,121 @@
+/**
+ * JARVIS UX/UI Redesign — Stage 1 Design Token System
+ * Reference viewport: 1920 x 1080 desktop.
+ *
+ * Preserves the original dark sci-fi cyan/teal identity (`#00e5ff` / `#01060c`).
+ * Zero layout migrations or orb changes occur in this file.
+ */
+
+:root {
+  /* ---- Core Brand Palette (matches existing locked JARVIS orb) ---- */
+  --jarvis-cyan: #00e5ff;
+  --jarvis-teal: #12908f;
+  --jarvis-teal-deep: #0d4a4a;
+  --jarvis-bg: #01060c;
+  --jarvis-bg-elevated: #03101b;
+
+  /* ---- Subtle Glass Panel Surfaces ---- */
+  --surface-panel: rgba(2, 12, 20, 0.76);
+  --surface-card: rgba(6, 22, 34, 0.72);
+  --surface-card-hover: rgba(10, 32, 48, 0.82);
+  --surface-input: rgba(1, 10, 18, 0.88);
+  --surface-overlay: rgba(1, 6, 12, 0.92);
+
+  /* ---- Borders & Dividers ---- */
+  --border-subtle: rgba(0, 229, 255, 0.14);
+  --border-default: rgba(0, 229, 255, 0.28);
+  --border-active: rgba(0, 229, 255, 0.62);
+  --border-warn: rgba(255, 181, 71, 0.62);
+  --border-danger: rgba(255, 107, 107, 0.62);
+
+  /* ---- Accessible Text Hierarchy (WCAG AA on dark glass) ---- */
+  --text-primary: #eaf9ff;
+  --text-secondary: #a7d4e2;
+  --text-muted: #6c97a6;
+  --text-inverse: #01060c;
+
+  /* ---- Semantic Status Colors ---- */
+  --status-ok: #34f5a8;
+  --status-ok-bg: rgba(52, 245, 168, 0.12);
+  --status-info: #53c9ff;
+  --status-info-bg: rgba(83, 201, 255, 0.12);
+  --status-warn: #ffb547;
+  --status-warn-bg: rgba(255, 181, 71, 0.12);
+  --status-danger: #ff6b6b;
+  --status-danger-bg: rgba(255, 107, 107, 0.14);
+  --status-idle: #7699a8;
+  --status-idle-bg: rgba(118, 153, 168, 0.12);
+
+  /* ---- Typography Families ---- */
+  --font-display: 'Chakra Petch', system-ui, sans-serif;
+  --font-body: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', Menlo, monospace;
+
+  /* ---- Font Sizes (minimum 11px for metadata readability) ---- */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+
+  /* ---- Spacing Scale ---- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* ---- Border Radii ---- */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 9999px;
+
+  /* ---- Shadows & Glows ---- */
+  --shadow-panel: 0 8px 32px rgba(0, 0, 0, 0.48);
+  --shadow-card: 0 2px 12px rgba(0, 0, 0, 0.36);
+  --glow-cyan-sm: 0 0 12px rgba(0, 229, 255, 0.25);
+  --glow-cyan-md: 0 0 24px rgba(0, 229, 255, 0.32);
+  --glow-ok: 0 0 14px rgba(52, 245, 168, 0.3);
+  --glow-danger: 0 0 14px rgba(255, 107, 107, 0.32);
+
+  /* ---- Focus Indicator (Keyboard Accessibility) ---- */
+  --focus-ring: 0 0 0 2px #01060c, 0 0 0 4px rgba(0, 229, 255, 0.78);
+
+  /* ---- Motion / Animation Durations ---- */
+  --dur-instant: 90ms;
+  --dur-fast: 160ms;
+  --dur-normal: 260ms;
+  --dur-slow: 480ms;
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* ---- Z-Index Layers ---- */
+  --z-scene: 1;
+  --z-instruments: 2;
+  --z-panels: 4;
+  --z-scanlines: 5;
+  --z-chrome: 6;
+  --z-controls: 10;
+  --z-approval: 20;
+  --z-drawer: 30;
+  --z-modal: 40;
+
+  /* ---- 1920x1080 Three-Zone Desktop Reference ---- */
+  --layout-header-h: 56px;
+  --layout-footer-h: 76px;
+  --layout-left-w: 400px;
+  --layout-right-w: 380px;
+  --btn-min-h: 38px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 1ms;
+    --dur-normal: 1ms;
+    --dur-slow: 1ms;
+  }
+}

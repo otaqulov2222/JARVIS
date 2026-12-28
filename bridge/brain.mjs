@@ -798,6 +798,7 @@ export function attachMultiProviderSession({
   const memory = new MemoryStore({
     persistPath: memoryPersistPath,
     extraSecrets: () => collectConfigSecrets(config),
+    initialTelegramRecipient: auditLogger?.getLastVerifiedTelegramRecipient?.() ?? null,
   })
 
   const toolRegistry = new ToolRegistry({
@@ -911,6 +912,31 @@ export function attachMultiProviderSession({
     lastAcceptedAskText = dedupKey
     lastAcceptedAskAt = now
 
+    // Voice/text approval confirmation: if an approval is pending AND user says "ha/xa/roziman/ruxsat beraman/tasdiqlayman"
+    // or "yo'q/rad etaman/bekor qil", resolve THAT EXACT pending approval ID instead of cancelling it!
+    const VOICE_APPROVE_RE = /^\s*(?:ha|xa|roziman|ruxsat\s+beraman|ruxsat|tasdiqlayman|tasdiq|mayli|bajar|yes|approve|confirm|да|разрешаю|подтверждаю)[\s.!]*$/iu
+    const VOICE_DENY_RE = /^\s*(?:yo['’`ʻ]?q|rad\s+etaman|rad|bekor\s+qil|bekor|to['’`ʻ]?xtat|no|deny|reject|cancel|нет|отмена|отклонить)[\s.!]*$/iu
+    if (approvalEngine.hasPending?.() && (VOICE_APPROVE_RE.test(trimmed) || VOICE_DENY_RE.test(trimmed))) {
+      const pendingApr = approvalEngine.getLatestPending?.()
+      if (pendingApr) {
+        const approved = VOICE_APPROVE_RE.test(trimmed)
+        const res = approvalEngine.decide(pendingApr.id, approved, 'voice_or_text_confirmation')
+        send({ type: 'approval_result', id: pendingApr.id, approved, ...res })
+        send({
+          type: 'done',
+          text: approved
+            ? (res.ok ? 'Tasdiqlandi — amal davom ettirilmoqda.' : 'Bu ruxsat so‘rovi allaqachon yakunlangan yoki muddati tugagan.')
+            : 'So‘rov bekor qilindi.',
+          taskState: approved ? 'RUNNING' : 'CANCELLED',
+          verified: false,
+          sessionId,
+          turnCount,
+          ...(id ? { ask: id } : {}),
+        })
+        return
+      }
+    }
+
     // Cancel any previous in-flight request AND stale pending approvals before starting the new turn
     // (prevents an old win_focus_window prompt from appearing alongside a fresh question like "Nimalar qila olasan?").
     if (activeAbort) {
@@ -950,6 +976,7 @@ export function attachMultiProviderSession({
       sendTurn({
         type: 'done',
         text: result.text,
+        spokenText: result.spokenText ?? '',
         provider: result.provider,
         model: result.model,
         latencyMs: result.latencyMs,
@@ -958,6 +985,10 @@ export function attachMultiProviderSession({
         intent: result.intent,
         taskId: result.taskId ?? null,
         taskState: result.taskState ?? 'COMPLETED',
+        ...(result.deliveryStatus ? { deliveryStatus: result.deliveryStatus } : {}),
+        ...(result.windowStatus ? { windowStatus: result.windowStatus } : {}),
+        ...(result.mediaState ? { mediaState: result.mediaState } : {}),
+        ...(result.needsClarification ? { needsClarification: true } : {}),
         verified: Boolean(result.verified),
         ...(result.error ? { error: result.error } : {}),
         selectedProvider: result.selectedProvider ?? router.getSelectedProvider(),

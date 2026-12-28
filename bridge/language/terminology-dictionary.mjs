@@ -121,24 +121,29 @@ export const UZBEK_CYRILLIC_CHARS = /[ўқғҳЎҚҒҲ]/
 
 /** Common Russian words frequently appearing in Uzbek+Russian mixed speech. */
 export const RUSSIAN_MARKERS = Object.freeze([
-  'привет', 'открой', 'найди', 'покажи', 'проверь', 'закрой', 'пожалуйста',
+  'привет', 'здравствуй', 'здравствуйте', 'добрый', 'утро', 'вечер', 'день',
+  'открой', 'найди', 'покажи', 'проверь', 'закрой', 'пожалуйста',
   'спасибо', 'файл', 'файлы', 'папка', 'папку', 'память', 'система',
   'экран', 'окно', 'сделай', 'создай', 'рабочий', 'стол', 'проект',
-  'браузер', 'страницу', 'время', 'сегодня', 'завтра', 'можно', 'нужно',
-  'какой', 'сколько', 'когда', 'почему', 'что', 'как', 'это', 'для',
-  'без', 'или', 'но', 'приложения', 'настройки', 'компьютер', 'поиск',
+  'браузер', 'страницу', 'время', 'сегодня', 'завтра', 'сейчас', 'можно', 'нужно',
+  'какой', 'сколько', 'когда', 'почему', 'зачем', 'кто', 'где', 'что', 'как', 'дела',
+  'хорошо', 'да', 'нет', 'говори', 'слушай', 'расскажи', 'помоги', 'работаешь',
+  'это', 'для', 'без', 'или', 'но', 'приложения', 'настройки', 'компьютер', 'поиск',
 ])
 
 /** Common English words (excluding tech terms already protected). */
 export const ENGLISH_MARKERS = Object.freeze([
-  'the', 'is', 'are', 'was', 'were', 'what', 'when', 'where', 'why', 'how',
+  'the', 'is', 'are', 'am', 'was', 'were', 'what', 'when', 'where', 'why', 'how', 'who',
+  'you', 'your', 'me', 'we', 'they', 'can', 'could', 'will', 'would', 'should',
+  'have', 'has', 'had', 'do', 'does', 'did', 'doing', 'not', 'yes', 'no', 'going',
   'please', 'open', 'close', 'find', 'search', 'show', 'check', 'create',
-  'read', 'write', 'delete', 'start', 'stop', 'help', 'tell', 'give',
-  'my', 'your', 'this', 'that', 'with', 'from', 'about', 'for', 'and', 'or',
-  'but', 'hello', 'hi', 'hey', 'thanks', 'thank', 'good', 'morning', 'night',
-  'today', 'tomorrow', 'yesterday', 'file', 'files', 'folder', 'desktop',
-  'screen', 'window', 'memory', 'system', 'project', 'status', 'speak',
-  'switch', 'language', 'time', 'weather', 'explain', 'list',
+  'read', 'write', 'delete', 'start', 'stop', 'help', 'tell', 'give', 'say', 'talk',
+  'answer', 'repeat', 'want', 'need', 'know', 'think', 'like', 'love', 'working', 'joke',
+  'my', 'this', 'that', 'with', 'from', 'about', 'for', 'and', 'or', 'but',
+  'hello', 'hi', 'hey', 'bye', 'goodbye', 'welcome', 'sorry', 'thanks', 'thank',
+  'good', 'morning', 'night', 'today', 'tomorrow', 'yesterday', 'now', 'here', 'there', 'right',
+  'file', 'files', 'folder', 'desktop', 'screen', 'window', 'memory', 'system', 'project',
+  'status', 'speak', 'switch', 'language', 'time', 'weather', 'explain', 'list', 'name', 'boss', 'sir',
 ])
 
 /** English IT/technical words often code-switched inside Uzbek sentences. */

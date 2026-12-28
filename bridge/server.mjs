@@ -22,7 +22,7 @@ import { uiServer } from './ui.mjs'
 import { chromeAvailable, chromeServer } from './chrome.mjs'
 import { visionServer } from './vision.mjs'
 import { homedir, tmpdir } from 'node:os'
-import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve as resolvePath, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -319,12 +319,16 @@ const WORKSPACE = resolvePath(
 )
 mkdirSync(WORKSPACE, { recursive: true })
 
+const DESKTOP_ROOT = join(homedir(), 'Desktop')
 const TOOL_ROOTS = fileRoots({
   workspace: WORKSPACE,
-  extra: (process.env.JARVIS_FILE_ROOTS ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean),
+  extra: [
+    ...(existsSync(DESKTOP_ROOT) ? [DESKTOP_ROOT] : []),
+    ...(process.env.JARVIS_FILE_ROOTS ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ],
 })
 
 /**

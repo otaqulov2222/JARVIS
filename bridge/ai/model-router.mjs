@@ -386,6 +386,7 @@ export class ModelRouter {
       selectedProvider: this.selectedProvider,
       activeProvider: this.activeProvider,
       activeModel: this.activeModel ?? active?.model ?? null,
+      priority: [...(this.config.routing?.priority ?? [])],
       costPolicy: { ...this.config.costPolicy },
       providers,
       usage: this.usage.allSnapshots(),

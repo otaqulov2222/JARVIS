@@ -18,6 +18,89 @@ const entryPath = join(runtimeDir, 'node_modules', 'gapiring', 'src', 'index.js'
 let mod = null
 let engine = null
 
+/**
+ * Broadcast-safe speech loudness normalization for Gapiring Edge v2 Float32 PCM.
+ *
+ * Raw Gapiring output has healthy peaks (-0.6 to -4 dBFS) but a high crest
+ * factor (15-19 dB, RMS around -19 to -20 dBFS), which sounds ~4-6 dB quieter
+ * than Telegram voice messages or YouTube. This raises active speech RMS toward
+ * -13 dBFS (capped at +6 dB makeup gain) and applies a smooth tanh soft-limiter
+ * capped below -0.8 dBFS (0.912) so clipping is strictly 0.
+ *
+ * Applied right before mod.wav() so AudioCache and fresh /tts responses are
+ * byte-for-byte identical.
+ */
+function normalizeSpeechPcm(pcm) {
+  const n = pcm.length
+  if (!n) {
+    return { pcm, stats: { rawPeakDb: -99, rawRmsDb: -99, outPeakDb: -99, outRmsDb: -99, gainDb: 0, clipped: 0 } }
+  }
+  let rawPeak = 0
+  let rawSumSq = 0
+  let activeSumSq = 0
+  let activeCount = 0
+  for (let i = 0; i < n; i++) {
+    const s = pcm[i]
+    const a = Math.abs(s)
+    if (a > rawPeak) rawPeak = a
+    rawSumSq += s * s
+    if (a > 0.01) {
+      activeSumSq += s * s
+      activeCount++
+    }
+  }
+  const rawRms = Math.sqrt(rawSumSq / n)
+  const rawActiveRms = activeCount > 0 ? Math.sqrt(activeSumSq / activeCount) : rawRms
+
+  // Never boost silence or near-empty noise.
+  if (rawPeak < 0.005 || rawActiveRms < 0.002) {
+    const peakDb = +(20 * Math.log10(Math.max(1e-9, rawPeak))).toFixed(2)
+    const rmsDb = +(20 * Math.log10(Math.max(1e-9, rawRms))).toFixed(2)
+    return { pcm, stats: { rawPeakDb: peakDb, rawRmsDb: rmsDb, outPeakDb: peakDb, outRmsDb: rmsDb, gainDb: 0, clipped: 0 } }
+  }
+
+  const TARGET_ACTIVE_RMS = 0.224 // ~ -13.0 dBFS
+  const MAX_GAIN = 2.0            // max +6.0 dB makeup gain
+  const KNEE = 0.62               // soft-compression knee
+  const CEILING = 0.912           // ~ -0.8 dBFS strict ceiling
+  const HEADROOM = CEILING - KNEE // 0.292
+
+  const gain = Math.min(MAX_GAIN, Math.max(1.0, TARGET_ACTIVE_RMS / rawActiveRms))
+  const out = new Float32Array(n)
+  let outPeak = 0
+  let outSumSq = 0
+  let clipped = 0
+
+  for (let i = 0; i < n; i++) {
+    let x = pcm[i] * gain
+    const ax = Math.abs(x)
+    if (ax > KNEE) {
+      const sign = x < 0 ? -1 : 1
+      x = sign * (KNEE + HEADROOM * Math.tanh((ax - KNEE) / HEADROOM))
+    }
+    if (x > CEILING) x = CEILING
+    else if (x < -CEILING) x = -CEILING
+    if (Math.abs(x) >= 0.9999) clipped++
+    out[i] = x
+    const oa = Math.abs(x)
+    if (oa > outPeak) outPeak = oa
+    outSumSq += x * x
+  }
+
+  const outRms = Math.sqrt(outSumSq / n)
+  return {
+    pcm: out,
+    stats: {
+      rawPeakDb: +(20 * Math.log10(Math.max(1e-9, rawPeak))).toFixed(2),
+      rawRmsDb: +(20 * Math.log10(Math.max(1e-9, rawRms))).toFixed(2),
+      outPeakDb: +(20 * Math.log10(Math.max(1e-9, outPeak))).toFixed(2),
+      outRmsDb: +(20 * Math.log10(Math.max(1e-9, outRms))).toFixed(2),
+      gainDb: +(20 * Math.log10(gain)).toFixed(2),
+      clipped,
+    },
+  }
+}
+
 async function ensureLoaded() {
   if (engine) return engine
   const t0 = Date.now()
@@ -73,12 +156,13 @@ parentPort.on('message', async (msg) => {
       return
     }
 
-    const pcm = new Float32Array(totalSamples)
+    const rawPcm = new Float32Array(totalSamples)
     let off = 0
     for (const c of chunks) {
-      pcm.set(c, off)
+      rawPcm.set(c, off)
       off += c.length
     }
+    const { pcm, stats: audioStats } = normalizeSpeechPcm(rawPcm)
     const wavBytes = mod.wav(pcm, 24000)
     const wavBuffer = Buffer.from(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength)
     parentPort.postMessage({
@@ -88,6 +172,7 @@ parentPort.on('message', async (msg) => {
       samples: totalSamples,
       durationSec: Number((totalSamples / 24000).toFixed(3)),
       latencyMs: Date.now() - t0,
+      audioStats,
       wav: wavBuffer,
       streamingMode: 'buffered-wav',
     })

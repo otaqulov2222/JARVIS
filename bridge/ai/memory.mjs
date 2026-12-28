@@ -22,9 +22,10 @@ import { redactSecrets } from './errors.mjs'
 const MAX_CONVERSATION = 60
 const MAX_TASK_HISTORY = 100
 const MAX_APPROVED_DOCS = 20
+export const DEFAULT_PENDING_CLARIFICATION_TTL_MS = 5 * 60_000
 
 export class MemoryStore {
-  constructor({ persistPath = null, extraSecrets = () => [] } = {}) {
+  constructor({ persistPath = null, extraSecrets = () => [], initialTelegramRecipient = null } = {}) {
     this.persistPath = persistPath
     this.extraSecrets = extraSecrets
 
@@ -35,7 +36,26 @@ export class MemoryStore {
     this.projectContext = {}
     this.approvedDocs = []
 
+    // Session-scoped Telegram, media & JARVIS-opened window state (NEVER persisted to disk!).
+    this.lastVerifiedTelegramRecipient = null
+    this.lastSentTelegramMessage = null
+    this.pendingTelegramClarification = null
+    this.pendingDocumentCreate = null
+    this.pendingEmailDraft = null
+    this.pendingEmailMarkRead = null
+    this.lastGmailContext = null
+    this.lastMediaContext = null
+    this.managedWindows = []
+
     if (this.persistPath) this._loadPersistent()
+    if (initialTelegramRecipient && typeof initialTelegramRecipient.contact === 'string' && initialTelegramRecipient.contact.trim()) {
+      this.lastVerifiedTelegramRecipient = Object.freeze({
+        contact: this._clean(initialTelegramRecipient.contact).trim().slice(0, 120),
+        isSelfChat: Boolean(initialTelegramRecipient.isSelfChat),
+        verifiedAt: initialTelegramRecipient.verifiedAt ?? null,
+        source: initialTelegramRecipient.source ?? 'audit_log',
+      })
+    }
   }
 
   _clean(value) {
@@ -139,6 +159,292 @@ export class MemoryStore {
   clearConversation() {
     this.conversation = []
     this.rollingSummary = []
+    this.pendingTelegramClarification = null
+    this.pendingDocumentCreate = null
+    this.lastSentTelegramMessage = null
+    this.lastMediaContext = null
+  }
+
+  /** Track the latest verified outgoing Telegram message (in-memory ONLY) for edit/delete follow-ups. */
+  setLastSentTelegramMessage({ contact, isSelfChat = false, message, messageType = 'text', verified = false } = {}) {
+    if (verified !== true) return false
+    const cleanContact = this._clean(String(contact ?? '')).trim().slice(0, 120)
+    const cleanMsg = String(message ?? '').trim()
+    if (!cleanContact || !cleanMsg) return false
+    this.lastSentTelegramMessage = Object.freeze({
+      contact: cleanContact,
+      isSelfChat: Boolean(isSelfChat),
+      message: cleanMsg.slice(0, 2000),
+      messageType: String(messageType || 'text'),
+      sentAt: Date.now(),
+    })
+    return true
+  }
+
+  getLastSentTelegramMessage() {
+    return this.lastSentTelegramMessage
+  }
+
+  /** Record a window explicitly spawned by JARVIS so "men yangisini yop" closes ONLY that PID/HWND. */
+  recordManagedWindow({ appId, pid, hwnd } = {}) {
+    const cleanApp = String(appId ?? '').trim().toLowerCase()
+    const numPid = Number(pid) || 0
+    const numHwnd = Number(hwnd) || 0
+    if (!cleanApp || numPid <= 0) return false
+    this.managedWindows = [
+      ...this.managedWindows.filter((w) => w.pid !== numPid),
+      Object.freeze({ appId: cleanApp, pid: numPid, hwnd: numHwnd, openedAt: Date.now() }),
+    ].slice(-12)
+    return true
+  }
+
+  getLatestManagedWindow(appId = null) {
+    const target = appId ? String(appId).trim().toLowerCase() : null
+    for (let i = this.managedWindows.length - 1; i >= 0; i--) {
+      if (!target || this.managedWindows[i].appId === target) return this.managedWindows[i]
+    }
+    return null
+  }
+
+  removeManagedWindow(pid) {
+    const numPid = Number(pid) || 0
+    if (!numPid) return
+    this.managedWindows = this.managedWindows.filter((w) => w.pid !== numPid)
+  }
+
+  /** Session-scoped YouTube / media context for follow-up commands ("endi shu musiqani qo'y", "to'xtat", "ovozsiz qil", "100% qil", "YouTube'ni yop"). */
+  setMediaContext({
+    query = null,
+    selectedTitle = null,
+    selectedUrl = null,
+    mediaState = null,
+    results = [],
+    browser = null,
+    browserPid = undefined,
+    browserHwnd = undefined,
+    targetId = undefined,
+    videoId = undefined,
+    lastKnownVolume = undefined,
+    lastNonZeroVolume = undefined,
+    muted = undefined,
+    playbackState = undefined,
+    ownedByJarvis = undefined,
+    lastVerifiedAt = undefined,
+  } = {}) {
+    const prev = this.lastMediaContext ?? {}
+    const nextVol = lastKnownVolume !== undefined ? lastKnownVolume : prev.lastKnownVolume ?? null
+    const nextNonZero = lastNonZeroVolume !== undefined
+      ? (Number(lastNonZeroVolume) > 0 ? Number(lastNonZeroVolume) : prev.lastNonZeroVolume ?? null)
+      : (Number(nextVol) > 0 ? Number(nextVol) : prev.lastNonZeroVolume ?? null)
+    this.lastMediaContext = Object.freeze({
+      query: query ? this._clean(String(query)).trim().slice(0, 160) : prev.query ?? null,
+      selectedTitle: selectedTitle ? this._clean(String(selectedTitle)).trim().slice(0, 200) : prev.selectedTitle ?? null,
+      selectedUrl: selectedUrl ? String(selectedUrl).slice(0, 300) : prev.selectedUrl ?? null,
+      mediaState: mediaState ? String(mediaState) : prev.mediaState ?? null,
+      browser: browser ? String(browser) : prev.browser ?? null,
+      browserPid: browserPid !== undefined ? (browserPid ? Number(browserPid) : null) : (prev.browserPid ?? null),
+      browserHwnd: browserHwnd !== undefined ? (browserHwnd ? Number(browserHwnd) : null) : (prev.browserHwnd ?? null),
+      targetId: targetId !== undefined ? (targetId ? String(targetId).slice(0, 120) : null) : (prev.targetId ?? null),
+      videoId: videoId !== undefined ? (videoId ? String(videoId).slice(0, 40) : null) : (prev.videoId ?? null),
+      lastKnownVolume: nextVol !== null && Number.isFinite(Number(nextVol)) ? Number(nextVol) : null,
+      lastNonZeroVolume: nextNonZero !== null && Number.isFinite(Number(nextNonZero)) ? Number(nextNonZero) : null,
+      muted: muted !== undefined ? Boolean(muted) : (prev.muted ?? null),
+      playbackState: playbackState !== undefined ? (playbackState ? String(playbackState) : null) : (prev.playbackState ?? null),
+      ownedByJarvis: ownedByJarvis !== undefined ? Boolean(ownedByJarvis) : (prev.ownedByJarvis ?? false),
+      lastVerifiedAt: lastVerifiedAt !== undefined ? lastVerifiedAt : (prev.lastVerifiedAt ?? null),
+      results: Array.isArray(results) && results.length > 0 ? results.slice(0, 8) : prev.results ?? [],
+      updatedAt: Date.now(),
+    })
+    return this.lastMediaContext
+  }
+
+  getMediaContext() {
+    return this.lastMediaContext
+  }
+
+  /**
+   * Update the session's last confirmed Telegram recipient.
+   * Strictly ignores unverified or failed sends! Stores ONLY recipient identifier (zero message text).
+   */
+  setLastVerifiedTelegramRecipient({ contact, isSelfChat = false, verified = false, deliveryStatus = null, verifiedAt = null } = {}) {
+    if (verified !== true) return false
+    if (deliveryStatus && deliveryStatus !== 'DELIVERED_VERIFIED') return false
+    const cleanContact = this._clean(String(contact ?? '')).trim().slice(0, 120)
+    if (!cleanContact) return false
+    this.lastVerifiedTelegramRecipient = Object.freeze({
+      contact: cleanContact,
+      isSelfChat: Boolean(isSelfChat),
+      verifiedAt: verifiedAt ?? new Date().toISOString(),
+      source: 'session_verified',
+    })
+    return true
+  }
+
+  getLastVerifiedTelegramRecipient() {
+    return this.lastVerifiedTelegramRecipient
+  }
+
+  /** Store latest read-only Gmail inbox metadata in session memory (NEVER persisted to disk). */
+  setLastGmailContext({ accounts = [], messages = [], updatedAt = Date.now() } = {}) {
+    this.lastGmailContext = Object.freeze({
+      accounts: Array.isArray(accounts) ? accounts.slice(0, 6) : [],
+      messages: Array.isArray(messages) ? messages.slice(0, 15).map((m) => ({
+        account: m.account || null,
+        uid: m.uid || null,
+        threadId: m.threadId || null,
+        fromEmail: m.fromEmail || null,
+        fromName: m.fromName ? this._clean(m.fromName).slice(0, 80) : null,
+        subject: m.subject ? this._clean(m.subject).slice(0, 160) : null,
+        messageId: m.messageId || null,
+        references: m.references || null,
+      })) : [],
+      updatedAt,
+    })
+    return this.lastGmailContext
+  }
+
+  getLastGmailContext() {
+    return this.lastGmailContext
+  }
+
+  /** Temporarily hold an outgoing email draft awaiting EXPLICIT owner confirmation (5-min TTL). */
+  setPendingEmailDraft({
+    fromAccount = null,
+    to = null,
+    subject = 'Xabar',
+    body = null,
+    inReplyTo = null,
+    references = null,
+    threadId = null,
+    ttlMs = DEFAULT_PENDING_CLARIFICATION_TTL_MS,
+    now = Date.now(),
+  } = {}) {
+    const safeTtl = Math.max(1000, Number(ttlMs) || DEFAULT_PENDING_CLARIFICATION_TTL_MS)
+    this.pendingEmailDraft = Object.freeze({
+      fromAccount: fromAccount ? String(fromAccount).trim() : null,
+      to: to ? String(to).trim() : null,
+      subject: subject ? this._clean(subject).trim().slice(0, 160) : 'Xabar',
+      body: body ? this._clean(body).trim().slice(0, 4000) : null,
+      inReplyTo: inReplyTo ? String(inReplyTo).trim() : null,
+      references: references ? String(references).trim() : null,
+      threadId: threadId ? String(threadId).trim() : null,
+      createdAt: now,
+      expiresAt: now + safeTtl,
+    })
+    return this.pendingEmailDraft
+  }
+
+  getPendingEmailDraft(now = Date.now()) {
+    if (!this.pendingEmailDraft) return null
+    if (now > this.pendingEmailDraft.expiresAt) {
+      this.pendingEmailDraft = null
+      return null
+    }
+    return this.pendingEmailDraft
+  }
+
+  clearPendingEmailDraft() {
+    this.pendingEmailDraft = null
+  }
+
+  setPendingEmailMarkRead({ account = null, ttlMs = DEFAULT_PENDING_CLARIFICATION_TTL_MS, now = Date.now() } = {}) {
+    const safeTtl = Math.max(1000, Number(ttlMs) || DEFAULT_PENDING_CLARIFICATION_TTL_MS)
+    this.pendingEmailMarkRead = Object.freeze({
+      account: account ? String(account).trim() : null,
+      createdAt: now,
+      expiresAt: now + safeTtl,
+    })
+    return this.pendingEmailMarkRead
+  }
+
+  getPendingEmailMarkRead(now = Date.now()) {
+    if (!this.pendingEmailMarkRead) return null
+    if (now > this.pendingEmailMarkRead.expiresAt) {
+      this.pendingEmailMarkRead = null
+      return null
+    }
+    return this.pendingEmailMarkRead
+  }
+
+  clearPendingEmailMarkRead() {
+    this.pendingEmailMarkRead = null
+  }
+
+  /**
+   * Temporarily hold a partially-specified Telegram request pending clarification (5-min default TTL).
+   * In-memory only — NEVER persisted to disk.
+   */
+  setPendingTelegramClarification({
+    message = null,
+    contact = null,
+    isSelfChat = false,
+    scope = 'for_everyone',
+    reason = 'missing_recipient',
+    taskId = null,
+    ttlMs = DEFAULT_PENDING_CLARIFICATION_TTL_MS,
+    now = Date.now(),
+  } = {}) {
+    const cleanMsg = message != null ? this._clean(String(message)).trim() : null
+    const cleanContact = contact != null ? this._clean(String(contact)).trim().slice(0, 120) : null
+    const safeTtl = Math.max(1000, Number(ttlMs) || DEFAULT_PENDING_CLARIFICATION_TTL_MS)
+    this.pendingTelegramClarification = Object.freeze({
+      message: cleanMsg || null,
+      contact: cleanContact || null,
+      isSelfChat: Boolean(isSelfChat),
+      scope: scope === 'for_me' ? 'for_me' : 'for_everyone',
+      reason: String(reason),
+      taskId: taskId ?? null,
+      createdAt: now,
+      expiresAt: now + safeTtl,
+    })
+    return this.pendingTelegramClarification
+  }
+
+  getPendingTelegramClarification({ now = Date.now() } = {}) {
+    const p = this.pendingTelegramClarification
+    if (!p) return null
+    if (now >= p.expiresAt) {
+      this.pendingTelegramClarification = null
+      return null
+    }
+    return p
+  }
+
+  clearPendingTelegramClarification() {
+    this.pendingTelegramClarification = null
+  }
+
+  /** Temporarily hold pending document-creation details (e.g. "yangi word file och" -> "desktopga saqla"). */
+  setPendingDocumentCreate({
+    docType = 'docx',
+    folder = 'desktop',
+    fileName = '',
+    ttlMs = DEFAULT_PENDING_CLARIFICATION_TTL_MS,
+    now = Date.now(),
+  } = {}) {
+    const safeTtl = Math.max(1000, Number(ttlMs) || DEFAULT_PENDING_CLARIFICATION_TTL_MS)
+    this.pendingDocumentCreate = Object.freeze({
+      docType: String(docType || 'docx').toLowerCase(),
+      folder: String(folder || 'desktop').toLowerCase(),
+      fileName: String(fileName || '').trim().slice(0, 120),
+      createdAt: now,
+      expiresAt: now + safeTtl,
+    })
+    return this.pendingDocumentCreate
+  }
+
+  getPendingDocumentCreate({ now = Date.now() } = {}) {
+    const p = this.pendingDocumentCreate
+    if (!p) return null
+    if (now >= p.expiresAt) {
+      this.pendingDocumentCreate = null
+      return null
+    }
+    return p
+  }
+
+  clearPendingDocumentCreate() {
+    this.pendingDocumentCreate = null
   }
 
   // 2. Persistent user preferences
@@ -179,7 +485,8 @@ export class MemoryStore {
   setProjectContext(key, value) {
     const k = this._clean(key).trim()
     if (!k || /key|token|secret|password/i.test(k)) return
-    this.projectContext[k] = typeof value === 'string' ? this._clean(value) : this._cleanObj(value)
+    if (value === null || value === undefined) delete this.projectContext[k]
+    else this.projectContext[k] = typeof value === 'string' ? this._clean(value) : this._cleanObj(value)
     this._savePersistent()
   }
 

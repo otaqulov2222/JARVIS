@@ -365,21 +365,30 @@ export async function getSessionDiagnostics({ runner = runWindowsScript, signal 
       public static class SessDiag {
         [DllImport("user32.dll")] public static extern IntPtr GetProcessWindowStation();
         [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint dwThreadId);
-        [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
         [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
-        [DllImport("user32.dll")] public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+        // UOI_NAME reads desktop object data, so request DESKTOP_READOBJECTS (0x0001).
+        public const uint DESKTOP_READOBJECTS = 0x0001;
         public static string ObjName(IntPtr h) {
           if (h == IntPtr.Zero) return "(null)";
           var sb = new StringBuilder(256); int need = 0;
-          return GetUserObjectInformation(h, 2, sb, sb.Capacity, out need) ? sb.ToString() : "(err)";
+          return GetUserObjectInformation(h, 2, sb, sb.Capacity, out need)
+            ? sb.ToString()
+            : "(err:" + Marshal.GetLastWin32Error().ToString() + ")";
+        }
+        public static bool IsValidDesktopName(string name) {
+          return !String.IsNullOrWhiteSpace(name)
+            && name != "(null)"
+            && !name.StartsWith("(err", StringComparison.Ordinal);
         }
       }
 "@
       $ws = [SessDiag]::ObjName([SessDiag]::GetProcessWindowStation())
       $td = [SessDiag]::ObjName([SessDiag]::GetThreadDesktop([SessDiag]::GetCurrentThreadId()))
-      $idH = [SessDiag]::OpenInputDesktop(0, $false, 0x0100)
+      $idH = [SessDiag]::OpenInputDesktop(0, $false, [SessDiag]::DESKTOP_READOBJECTS)
       $idName = [SessDiag]::ObjName($idH)
       if ($idH -ne [IntPtr]::Zero) { [void][SessDiag]::CloseDesktop($idH) }
       $fg = [int64][SessDiag]::GetForegroundWindow()
@@ -388,7 +397,8 @@ export async function getSessionDiagnostics({ runner = runWindowsScript, signal 
       $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
       $wgc = $false
       try { $t = [Type]::GetType('Windows.Graphics.Capture.GraphicsCaptureSession, Windows, ContentType=WindowsRuntime'); $wgc = ($null -ne $t) } catch {}
-      $desktopMatches = ($td -eq $idName -and $idName -ne '(null)')
+      $desktopNamesReadable = [SessDiag]::IsValidDesktopName($td) -and [SessDiag]::IsValidDesktopName($idName)
+      $desktopMatches = ($desktopNamesReadable -and $td -eq $idName)
       @{
         processSessionId = $p.SessionId
         userInteractive = [Environment]::UserInteractive

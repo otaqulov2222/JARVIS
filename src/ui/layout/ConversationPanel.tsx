@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useStore, type Turn } from '../../store'
 import { uiStrings } from '../../lib/i18n'
+import { humanizeActionLabel } from '../../lib/action-labels'
 import { TaskStateBadge } from '../shared/TaskStateBadge'
 import { SafeMarkdown, highlightQuery } from '../shared/SafeMarkdown'
 
@@ -87,16 +88,20 @@ export function ConversationPanel() {
     if (nearBottom && hasUnseenBelow) setHasUnseenBelow(false)
   }
 
+  const lastTurnLen = canonicalTurns.length > 0
+    ? (canonicalTurns[canonicalTurns.length - 1].content ?? canonicalTurns[canonicalTurns.length - 1].text ?? '').length
+    : 0
+
   useEffect(() => {
     const el = listRef.current
     if (!el || query.trim()) return
     if (stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight
-      setHasUnseenBelow(false)
+      setHasUnseenBelow((prev) => (prev ? false : prev))
     } else if (canonicalTurns.length > 0) {
-      setHasUnseenBelow(true)
+      setHasUnseenBelow((prev) => (prev ? prev : true))
     }
-  }, [canonicalTurns, query])
+  }, [canonicalTurns.length, lastTurnLen, query])
 
   const jumpToBottom = () => {
     const el = listRef.current
@@ -232,7 +237,7 @@ export function ConversationPanel() {
                       <div className="cmsg-tools">
                         {item.tools!.map((tool, idx) => (
                           <span key={`${tool}-${idx}`} className="cmsg-tool-chip">
-                            {highlightMatch(tool.replace(/[_-]/g, ' '), query)}
+                            {highlightMatch(humanizeActionLabel(tool, language), query)}
                           </span>
                         ))}
                       </div>

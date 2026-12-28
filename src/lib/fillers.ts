@@ -19,7 +19,7 @@ const POOLS: Record<'uz-Latn' | 'uz-Cyrl' | 'en', PoolSet> = {
   'uz-Latn': {
     working: ['Bajarilmoqda.', 'Tekshirilmoqda.', 'Tayyorlanmoqda.', 'Qidirilmoqda.'],
     acknowledge: ['Tushunarli.', 'Hoziroq bajaraman.', 'Boshlandi.'],
-    attention: ['Labbay, eshitaman.', 'JARVIS sizni tinglamoqda.', 'Buyruqni ayting.'],
+    attention: ['Eshitaman, boshliq.', 'Labbay, boshliq.'],
     browser: ['Brauzer ochilmoqda.', 'Sahifa tekshirilmoqda.'],
     search: ['Qidiruv bajarilmoqda.', "Ma'lumot qidirilmoqda."],
     files: ['Fayllar tekshirilmoqda.', 'Loyiha qidirilmoqda.'],
@@ -28,7 +28,7 @@ const POOLS: Record<'uz-Latn' | 'uz-Cyrl' | 'en', PoolSet> = {
   'uz-Cyrl': {
     working: ['Бажарилмоқда.', 'Текширилмоқда.', 'Тайёрланмоқда.', 'Қидирилмоқда.'],
     acknowledge: ['Тушунарли.', 'Ҳозироқ бажараман.', 'Бошланди.'],
-    attention: ['Лаббай, эшитаман.', 'JARVIS сизни тингламоқда.', 'Буйруқни айтинг.'],
+    attention: ['Лаббай, эшитаман.', 'Жарвис сизни тингламоқда.', 'Буйруқни айтинг.'],
     browser: ['Браузер очилмоқда.', 'Саҳифа текширилмоқда.'],
     search: ['Қидирув бажарилмоқда.', 'Маълумот қидирилмоқда.'],
     files: ['Файллар текширилмоқда.', 'Лойиҳа қидирилмоқда.'],

@@ -77,11 +77,16 @@ function renderInline(line: string, query: string, keyPrefix: string): ReactNode
 
 export function SafeMarkdown({ text, query = '' }: { text: string; query?: string }) {
   if (!text) return null
-  // Defense-in-depth: never render raw leaked <tool_call> XML markup as normal assistant prose.
-  const safeText = String(text).replace(
-    /<\s*tool_call\b[^>]*>[\s\S]*?<\s*\/\s*tool_call\s*>/gi,
-    '[Vosita chaqiruvi bajarilmadi: noto‘g‘ri matnli format bloklandi.]',
-  )
+  // Defense-in-depth: never render raw leaked <tool_call> XML or raw JSON {"tool":...} markup as normal assistant prose.
+  const safeText = String(text)
+    .replace(
+      /<\s*tool_call\b[^>]*>[\s\S]*?<\s*\/\s*tool_call\s*>/gi,
+      '[Vosita chaqiruvi bajarilmadi: noto‘g‘ri matnli format bloklandi.]',
+    )
+    .replace(
+      /\{\s*"(?:tool|tool_name|function)"\s*:\s*"[\w-]+"[\s\S]*?\}/gi,
+      '[Bu amalni avtomatik bajarib bo‘lmadi.]',
+    )
   const lines = safeText.replace(/\r\n/g, '\n').split('\n')
   const blocks: ReactNode[] = []
   let i = 0
@@ -160,17 +165,42 @@ export function SafeMarkdown({ text, query = '' }: { text: string; query?: strin
       continue
     }
 
-    // Ordered list (1. ...)
+    // Ordered list (1. ...), preserving start number and absorbing indented continuation lines
+    // so multi-line news/report items render as 1., 2., 3. instead of resetting to 1., 1., 1.!
     if (/^\s*\d+[.)]\s+/.test(line)) {
-      const items: string[] = []
-      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*\d+[.)]\s+/, ''))
-        i++
+      const firstNum = parseInt(line.match(/^\s*(\d+)[.)]\s+/)?.[1] ?? '1', 10)
+      const items: Array<{ head: string; extras: string[] }> = []
+      while (i < lines.length) {
+        const cur = lines[i]
+        const om = cur.match(/^\s*(\d+)[.)]\s+(.*)$/)
+        if (om) {
+          items.push({ head: om[2], extras: [] })
+          i++
+          continue
+        }
+        // Indented continuation line belongs to the previous list item (e.g. news summary).
+        if (items.length > 0 && /^ {2,}\S/.test(cur)) {
+          items[items.length - 1].extras.push(cur.trim())
+          i++
+          continue
+        }
+        break
       }
       blocks.push(
-        <ol key={`ol-${blocks.length}`} className="cmd-md-list">
+        <ol
+          key={`ol-${blocks.length}`}
+          className="cmd-md-list"
+          start={Number.isFinite(firstNum) && firstNum > 0 ? firstNum : 1}
+        >
           {items.map((it, idx) => (
-            <li key={idx}>{renderInline(it, query, `ol-${blocks.length}-${idx}`)}</li>
+            <li key={idx}>
+              <div>{renderInline(it.head, query, `ol-${blocks.length}-${idx}`)}</div>
+              {it.extras.map((ex, eIdx) => (
+                <div key={eIdx} className="cmd-md-li-sub">
+                  {renderInline(ex, query, `ol-${blocks.length}-${idx}-ex${eIdx}`)}
+                </div>
+              ))}
+            </li>
           ))}
         </ol>,
       )

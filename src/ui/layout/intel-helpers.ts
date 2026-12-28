@@ -144,10 +144,9 @@ export function buildActivityEvents(
     const effectiveStatus: TaskLifecycleState =
       turn.status === 'verified' && !effectiveVerified ? 'completed' : turn.status
     const snippet = (turn.content ?? turn.text ?? turn.rawTranscript ?? '').trim()
-    const toolSuffix = turn.tools && turn.tools.length > 0 ? ` [${turn.tools.join(', ')}]` : ''
     const message = turn.error
       ? turn.error
-      : `${snippet.length > 120 ? `${snippet.slice(0, 120)}…` : snippet}${toolSuffix}`
+      : `${snippet.length > 120 ? `${snippet.slice(0, 120)}…` : snippet}`
 
     out.push({
       id: baseId,

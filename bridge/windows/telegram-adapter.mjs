@@ -18,6 +18,12 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { runWindowsScript } from './native-runner.mjs'
 import { defaultAppRegistry } from './app-registry.mjs'
+import {
+  BINDING_SOURCE,
+  PS_CANONICAL_TELEGRAM_BINDING_HELPER,
+  buildCanonicalBindingMetadata,
+  createCorrelationId,
+} from './telegram-binding.mjs'
 
 export const DEFAULT_PERMISSIONS_PATH = join(homedir(), '.jarvis', 'permissions.json')
 
@@ -94,6 +100,305 @@ const PS_NORMALIZE_TITLE_HELPER = String.raw`
           $s = [regex]::Replace($s, "\s*(?:[-\u2013\u2014]\s*)?\(\s*\d+\s*\)\s*$", "")
           $s = [regex]::Replace($s, "\s+", " ").Trim().ToLowerInvariant()
           return $s
+        }
+`
+
+// Shared Telegram bubble + popup discovery helpers for editMessage() and deleteMessage().
+// - Reads text from Name, ValuePattern, AND TextPattern (case-insensitive).
+// - Walks up ControlViewWalker up to 4 levels if leaf element has an empty/tiny BoundingRectangle.
+// - Relaxes width cap to 0.99 so full-row ListItems inside narrow Telegram windows are NOT dropped.
+// - Finds right-click context menus & Delete confirmation dialogs via direct EnumWindows(boundPid)
+//   instead of slow, capped RootElement.FindAll scans.
+const PS_TELEGRAM_BUBBLE_HELPERS = String.raw`
+        if (-not ('TgBubbleRectApi' -as [type])) {
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          [StructLayout(LayoutKind.Sequential)] public struct TgBubbleRect { public int Left, Top, Right, Bottom; }
+          public static class TgBubbleRectApi {
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out TgBubbleRect r);
+          }
+"@
+        }
+        function Get-TgElementText($el) {
+          $parts = New-Object System.Collections.Generic.List[string]
+          try {
+            $nm = [string]$el.Current.Name
+            if ($nm) { $parts.Add($nm) }
+          } catch {}
+          try {
+            $vp = $null
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+              $val = [string]$vp.Current.Value
+              if ($val) { $parts.Add($val) }
+            }
+          } catch {}
+          try {
+            $tp = $null
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+              $txt = [string]$tp.DocumentRange.GetText(512)
+              if ($txt) { $parts.Add($txt) }
+            }
+          } catch {}
+          if ($parts.Count -eq 0) { return '' }
+          return ($parts -join ' ')
+        }
+        function Get-TgClickableRect($el, [double]$winW, [double]$winH) {
+          $cur = $el
+          $walker = $null
+          try { $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker } catch {}
+          for ($depth = 0; $depth -le 4 -and $null -ne $cur; $depth++) {
+            try {
+              $br = $cur.Current.BoundingRectangle
+              if (-not $br.IsEmpty -and -not [double]::IsNaN($br.Left) -and -not [double]::IsInfinity($br.Left) -and $br.Width -ge 10 -and $br.Height -ge 10) {
+                if ($br.Width -le ($winW * 0.99) -and $br.Height -le ($winH * 0.70)) {
+                  return $br
+                }
+              }
+            } catch {}
+            if ($null -eq $walker) { break }
+            try { $cur = $walker.GetParent($cur) } catch { break }
+          }
+          return [System.Windows.Rect]::Empty
+        }
+        function Find-TgMessageBubbles([IntPtr]$hWnd, [string]$wantText) {
+          $list = New-Object System.Collections.Generic.List[object]
+          $rawTextHits = 0
+          $rejectedRect = 0
+          $descCount = 0
+          $all = $null
+          foreach ($d in @(0, 200, 350)) {
+            if ($d -gt 0) { Start-Sleep -Milliseconds $d }
+            try {
+              $winRoot = [System.Windows.Automation.AutomationElement]::FromHandle($hWnd)
+              if ($null -ne $winRoot) {
+                $all = $winRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                if ($null -ne $all) { break }
+              }
+            } catch { $all = $null }
+          }
+          if ($null -eq $all) {
+            return @{ items = @(); rawTextHits = 0; rejectedRect = 0; descCount = 0 }
+          }
+          $descCount = $all.Count
+          $wr = New-Object TgBubbleRect
+          [void][TgBubbleRectApi]::GetWindowRect($hWnd, [ref]$wr)
+          $winW = [Math]::Max(1, $wr.Right - $wr.Left)
+          $winH = [Math]::Max(1, $wr.Bottom - $wr.Top)
+          $lim = [Math]::Min($all.Count, 2400)
+          for ($i = 0; $i -lt $lim; $i++) {
+            try {
+              $el = $all.Item($i)
+              $c = $el.Current
+              if ($c.IsOffscreen -or $c.IsPassword) { continue }
+              $aid = [string]$c.AutomationId
+              if ($aid -match 'SearchWidget' -or $aid -match 'Ui::InputField' -or $aid -match 'TopBarWidget') { continue }
+              $ct = if ($c.ControlType) { [string]$c.ControlType.ProgrammaticName } else { '' }
+              if (-not ($ct -like '*ListItem*' -or $ct -like '*DataItem*' -or $ct -like '*Text*' -or $ct -like '*Document*' -or $ct -like '*Custom*' -or $ct -like '*Group*' -or $ct -like '*Pane*')) { continue }
+              $txt = Get-TgElementText $el
+              if (-not $txt -or $txt.IndexOf($wantText, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+              $rawTextHits++
+              $br = Get-TgClickableRect $el $winW $winH
+              if ($br.IsEmpty -or $br.Width -lt 10 -or $br.Height -lt 10) {
+                $rejectedRect++
+                continue
+              }
+              if (($br.Width * $br.Height) -gt ($winW * $winH * 0.60)) {
+                $rejectedRect++
+                continue
+              }
+              $inChatList = ($aid -match 'HistoryView::ListWidget|HistoryView::ChatWidget')
+              $cx = [int][Math]::Round($br.Left + ($br.Width / 2))
+              $cy = [int][Math]::Round($br.Top + ($br.Height / 2))
+              if ($cy -lt ($wr.Top + ($winH * 0.11))) {
+                $rejectedRect++
+                continue
+              }
+              $list.Add(@{ el = $el; cx = $cx; cy = $cy; top = [double]$br.Top; area = [double]($br.Width * $br.Height); inChatList = $inChatList })
+            } catch { continue }
+          }
+          $chatOnly = @($list | Where-Object { $_.inChatList })
+          $chosen = if ($chatOnly.Count -gt 0) { $chatOnly } else { $list }
+          $sorted = @($chosen | Sort-Object { -$_.top }, { $_.area })
+          return @{ items = $sorted; rawTextHits = $rawTextHits; rejectedRect = $rejectedRect; descCount = $descCount }
+        }
+        function Find-TgPopupElement([int]$boundPid, [string]$typeLike, [string]$nameRegex, [IntPtr]$mainHwnd = [IntPtr]::Zero, [switch]$PreferEnd) {
+          $script:tgPopWins = New-Object System.Collections.Generic.List[int64]
+          $cbP = [TgCanonWin32+EnumProc]{
+            param($ph, $pl)
+            [uint32]$pp = 0
+            [void][TgCanonWin32]::GetWindowThreadProcessId($ph, [ref]$pp)
+            if ([int]$pp -eq $boundPid -and [TgCanonWin32]::IsWindowVisible($ph)) {
+              $script:tgPopWins.Add([int64]$ph)
+            }
+            return $true
+          }
+          [void][TgCanonWin32]::EnumWindows($cbP, [IntPtr]::Zero)
+          # Search separate popup windows FIRST (context menus), then main HWND (Qt in-window modal overlays
+          # like "Also delete for <name>" live near the END of the main HWND UIA tree, well past index 200!).
+          $ordered = New-Object System.Collections.Generic.List[int64]
+          foreach ($phv in $script:tgPopWins) {
+            if ($mainHwnd -eq [IntPtr]::Zero -or $phv -ne $mainHwnd.ToInt64()) { $ordered.Add($phv) }
+          }
+          foreach ($phv in $script:tgPopWins) {
+            if ($mainHwnd -ne [IntPtr]::Zero -and $phv -eq $mainHwnd.ToInt64()) { $ordered.Add($phv) }
+          }
+          foreach ($phv in $ordered) {
+            try {
+              $pRoot = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$phv)
+              $pNodes = $pRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+              $cnt = [int]$pNodes.Count
+              $pLim = [Math]::Min($cnt, 2600)
+              if ($PreferEnd) {
+                $startIdx = [Math]::Max(0, $cnt - $pLim)
+                for ($pi = ($cnt - 1); $pi -ge $startIdx; $pi--) {
+                  try {
+                    $pe = $pNodes.Item($pi); $pc = $pe.Current
+                    if ($pc.IsOffscreen) { continue }
+                    $pct = if ($pc.ControlType) { [string]$pc.ControlType.ProgrammaticName } else { '' }
+                    $pnm = [string]$pc.Name
+                    if ($pct -match $typeLike -and $pnm -match $nameRegex) { return $pe }
+                  } catch { continue }
+                }
+              } else {
+                for ($pi = 0; $pi -lt $pLim; $pi++) {
+                  try {
+                    $pe = $pNodes.Item($pi); $pc = $pe.Current
+                    if ($pc.IsOffscreen) { continue }
+                    $pct = if ($pc.ControlType) { [string]$pc.ControlType.ProgrammaticName } else { '' }
+                    $pnm = [string]$pc.Name
+                    if ($pct -match $typeLike -and $pnm -match $nameRegex) { return $pe }
+                  } catch { continue }
+                }
+              }
+            } catch { continue }
+          }
+          return $null
+        }
+        function Open-TgExactChat([IntPtr]$hWnd, [int]$boundPid, [string]$searchQuery, [hashtable]$allowedSet, [scriptblock]$safeClick) {
+          $wr = New-Object TgBubbleRect
+          [void][TgBubbleRectApi]::GetWindowRect($hWnd, [ref]$wr)
+          $searchEl = $null
+          $srRoot = $null
+          $backClicked = $false
+          foreach ($sd in @(0, 250, 450)) {
+            if ($sd -gt 0) { Start-Sleep -Milliseconds $sd }
+            try {
+              $srRoot = [System.Windows.Automation.AutomationElement]::FromHandle($hWnd)
+              [void][TgBubbleRectApi]::GetWindowRect($hWnd, [ref]$wr)
+              $wW = [Math]::Max(1, $wr.Right - $wr.Left)
+              $wH = [Math]::Max(1, $wr.Bottom - $wr.Top)
+              $nodes = $srRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+              $best = $null; $bestScore = -1
+              for ($si = 0; $si -lt [Math]::Min($nodes.Count, 800); $si++) {
+                try {
+                  $sel = $nodes.Item($si); $sc = $sel.Current
+                  if ($sc.IsOffscreen -or $sc.IsPassword -or -not $sc.IsEnabled) { continue }
+                  $said = [string]$sc.AutomationId; $scls = [string]$sc.ClassName
+                  $sct = if ($sc.ControlType) { [string]$sc.ControlType.ProgrammaticName } else { '' }
+                  if ($said -match 'HistoryView::ChatWidget') { continue }
+                  if ($said -match '(?:^|[.\s])Ui::InputField$' -or $scls -eq 'Ui::InputField' -or $sct -like '*Edit*') {
+                    $sbr = $sc.BoundingRectangle
+                    if ($sbr.IsEmpty -or [double]::IsNaN($sbr.Left) -or [double]::IsInfinity($sbr.Left) -or $sbr.Width -lt 20 -or $sbr.Height -lt 10) { continue }
+                    $rx = (($sbr.Left + ($sbr.Width / 2)) - $wr.Left) / $wW
+                    $ry = (($sbr.Top + ($sbr.Height / 2)) - $wr.Top) / $wH
+                    if ($rx -lt 0.80 -and $ry -lt 0.25) {
+                      $score = 0
+                      if ($said -match 'SearchWidget' -or $scls -match 'SearchWidget') { $score += 20 }
+                      if ($said -match 'InputField' -or $scls -eq 'Ui::InputField') { $score += 10 }
+                      if ($sct -like '*Edit*') { $score += 4 }
+                      if ($rx -lt 0.40) { $score += 5 }
+                      if ($ry -lt 0.16) { $score += 5 }
+                      if ($score -gt $bestScore) { $bestScore = $score; $best = $sel }
+                    }
+                  }
+                } catch { continue }
+              }
+              $searchEl = $best
+              if ($searchEl) { break }
+              if (-not $backClicked) {
+                for ($bi = 0; $bi -lt [Math]::Min($nodes.Count, 500); $bi++) {
+                  try {
+                    $bel = $nodes.Item($bi); $bc = $bel.Current
+                    if ($bc.IsOffscreen) { continue }
+                    if ([string]$bc.AutomationId -match 'HistoryView::TopBarWidget' -and ([string]$bc.Name -match '^(Назад|Back|Orqaga)$')) {
+                      $bbr = $bc.BoundingRectangle
+                      if (-not $bbr.IsEmpty -and $bbr.Width -gt 4 -and $bbr.Height -gt 4) {
+                        $backClicked = $true
+                        [void](& $safeClick ([int][Math]::Round($bbr.Left + $bbr.Width / 2)) ([int][Math]::Round($bbr.Top + $bbr.Height / 2)) $false)
+                        break
+                      }
+                    }
+                  } catch { continue }
+                }
+              }
+            } catch {}
+          }
+          if (-not $searchEl) { return $false }
+          $savedClip = $null; $hadClip = $false
+          try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $savedClip = [System.Windows.Forms.Clipboard]::GetText(); $hadClip = $true } } catch {}
+          try {
+            $focused = $false
+            try { if ($searchEl.Current.IsKeyboardFocusable) { $searchEl.SetFocus(); $focused = $true } } catch {}
+            if (-not $focused) {
+              $sbr = $searchEl.Current.BoundingRectangle
+              if (-not (& $safeClick ([int][Math]::Round($sbr.Left + $sbr.Width / 2)) ([int][Math]::Round($sbr.Top + $sbr.Height / 2)) $false)) { return $false }
+            }
+            Start-Sleep -Milliseconds 120
+            if ([TgCanonWin32]::GetForegroundWindow() -ne $hWnd) { return $false }
+            [System.Windows.Forms.Clipboard]::SetText($searchQuery)
+            Start-Sleep -Milliseconds 60
+            [System.Windows.Forms.SendKeys]::SendWait('^a')
+            Start-Sleep -Milliseconds 50
+            [System.Windows.Forms.SendKeys]::SendWait('^v')
+            Start-Sleep -Milliseconds 700
+            [void][TgBubbleRectApi]::GetWindowRect($hWnd, [ref]$wr)
+            $swW = [Math]::Max(1, $wr.Right - $wr.Left)
+            $swH = [Math]::Max(1, $wr.Bottom - $wr.Top)
+            $resNodes = $srRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $matchesRaw = New-Object System.Collections.Generic.List[object]
+            for ($ri = 0; $ri -lt [Math]::Min($resNodes.Count, 1200); $ri++) {
+              try {
+                $rel = $resNodes.Item($ri); $rc = $rel.Current
+                if ($rc.IsOffscreen -or $rc.IsPassword) { continue }
+                $raid = [string]$rc.AutomationId
+                if ($raid -match 'HistoryView::ChatWidget' -or $raid -match 'Ui::InputField') { continue }
+                $rct = if ($rc.ControlType) { [string]$rc.ControlType.ProgrammaticName } else { '' }
+                if (-not ($rct -like '*ListItem*' -or $rct -like '*DataItem*' -or $rct -like '*Button*' -or $rct -like '*Text*')) { continue }
+                $rbr = $rc.BoundingRectangle
+                if ($rbr.IsEmpty -or [double]::IsNaN($rbr.Left) -or [double]::IsInfinity($rbr.Left) -or $rbr.Width -lt 20 -or $rbr.Height -lt 10) { continue }
+                $rrx = (($rbr.Left + ($rbr.Width / 2)) - $wr.Left) / $swW
+                $rry = (($rbr.Top + ($rbr.Height / 2)) - $wr.Top) / $swH
+                if ($rrx -gt 0.90 -or $rry -lt 0.10 -or $rry -gt 0.96) { continue }
+                $rnm = [string]$rc.Name
+                if (-not $rnm) { continue }
+                $rNorm = Normalize-TgTitle (($rnm -split "[\r\n]")[0])
+                if ($rNorm -and $allowedSet.ContainsKey($rNorm)) {
+                  $matchesRaw.Add(@{ cx = [int][Math]::Round($rbr.Left + ($rbr.Width / 2)); cy = [int][Math]::Round($rbr.Top + ($rbr.Height / 2)); area = [double]($rbr.Width * $rbr.Height) })
+                }
+              } catch { continue }
+            }
+            $rows = New-Object System.Collections.Generic.List[object]
+            foreach ($m in ($matchesRaw | Sort-Object { $_.cy }, { -$_.area })) {
+              $dup = $false
+              foreach ($ex in $rows) { if ([Math]::Abs($ex.cy - $m.cy) -le 24) { $dup = $true; break } }
+              if (-not $dup) { $rows.Add($m) }
+            }
+            if ($rows.Count -ne 1) {
+              try { [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}') } catch {}
+              return $false
+            }
+            if (-not (& $safeClick $rows[0].cx $rows[0].cy $false)) { return $false }
+            Start-Sleep -Milliseconds 500
+            return $true
+          } catch {
+            return $false
+          } finally {
+            try {
+              if ($hadClip -and $null -ne $savedClip) { [System.Windows.Forms.Clipboard]::SetText($savedClip) }
+              else { [System.Windows.Forms.Clipboard]::Clear() }
+            } catch {}
+          }
         }
 `
 
@@ -1076,11 +1381,18 @@ export class TelegramAdapter {
       }
     }
 
-    // 1. OBSERVE & focus existing verified Telegram Desktop window (no duplicate spawn!).
+    // 1. Fresh correlation ID + OBSERVE/focus existing verified Telegram Desktop window (no duplicate spawn!).
+    const correlationId = createCorrelationId('tg')
+    const callerExpectedPid = expectedPid != null ? Number(expectedPid) : null
+    const callerExpectedHwnd = expectedHwnd != null ? Number(expectedHwnd) : null
+    const callerExplicitBinding = callerExpectedPid != null && callerExpectedHwnd != null
+
     const launchRes = await this.appRegistry.launch('telegram', { focusExisting: true, signal })
+    const appRegistryPid = launchRes?.pid != null ? Number(launchRes.pid) : null
+    const appRegistryHwnd = launchRes?.hwnd != null ? Number(launchRes.hwnd) : null
     if (
-      (expectedPid != null && Number(launchRes.pid) !== Number(expectedPid)) ||
-      (expectedHwnd != null && Number(launchRes.hwnd) !== Number(expectedHwnd))
+      (callerExpectedPid != null && appRegistryPid !== callerExpectedPid) ||
+      (callerExpectedHwnd != null && appRegistryHwnd !== callerExpectedHwnd)
     ) {
       return {
         ok: false,
@@ -1089,24 +1401,53 @@ export class TelegramAdapter {
         verified: false,
         code: 'stale_window_binding',
         error: 'Telegram oynasining PID yoki HWND qiymati o‘zgardi — eskirgan oyna bog‘lanishi rad etildi.',
+        binding: buildCanonicalBindingMetadata({
+          correlationId,
+          appRegistryPid,
+          adapterExpectedPid: callerExpectedPid ?? appRegistryPid,
+          rawBinding: {
+            pid: appRegistryPid,
+            hwnd: appRegistryHwnd,
+            hwndOwnerPid: appRegistryPid,
+            selectedHwnd: appRegistryHwnd,
+            expectedHwnd: callerExpectedHwnd ?? appRegistryHwnd,
+            executablePath: launchRes?.exePath ?? plan.exePath ?? '',
+          },
+          normalizedTitle: normalizeTelegramChatTitle(launchRes?.windowTitle ?? ''),
+        }),
       }
     }
-    if (!launchRes.desktopMatchesInput || !launchRes.hwnd || !launchRes.windowVisible) {
+    if (!launchRes.desktopMatchesInput) {
       return {
         ok: false,
         stage: 'observe',
-        state: 'started',
+        state: 'failed',
+        windowStatus: 'FAILED',
         verified: false,
-        code: launchRes.desktopMatchesInput === false ? 'desktop_mismatch' : 'telegram_window_unavailable',
-        error:
-          launchRes.desktopMatchesInput === false
-            ? 'Telegram oynasini tekshirish uchun Bridge Default desktopda ishlashi kerak.'
-            : 'Telegram Desktop oynasi ko‘rinmadi (tray ichida yoki yopiq).',
+        code: 'desktop_mismatch',
+        error: 'Telegram oynasini tekshirish uchun Bridge Default desktopda ishlashi kerak.',
         launch: {
           action: launchRes.action,
-          pid: launchRes.pid ?? null,
-          hwnd: launchRes.hwnd ?? 0,
-          desktopMatchesInput: Boolean(launchRes.desktopMatchesInput),
+          pid: appRegistryPid,
+          hwnd: appRegistryHwnd ?? 0,
+          desktopMatchesInput: false,
+        },
+      }
+    }
+    if (!launchRes.hwnd && !launchRes.windowVisible && launchRes.windowStatus === 'FAILED') {
+      return {
+        ok: false,
+        stage: 'observe',
+        state: 'failed',
+        windowStatus: 'FAILED',
+        verified: false,
+        code: launchRes.code ?? 'telegram_window_unavailable',
+        error: 'Telegram Desktop asosiy oynasi topilmadi va tiklanmadi.',
+        launch: {
+          action: launchRes.action,
+          pid: appRegistryPid,
+          hwnd: appRegistryHwnd ?? 0,
+          desktopMatchesInput: true,
         },
       }
     }
@@ -1120,23 +1461,30 @@ export class TelegramAdapter {
         dryRun: true,
         contact: plan.contact,
         messageLength: plan.messageLength,
-        pid: launchRes.pid,
-        hwnd: launchRes.hwnd,
+        pid: appRegistryPid,
+        hwnd: appRegistryHwnd,
         windowTitle: launchRes.windowTitle,
         note: 'Dry-run: Telegram oynasi tasdiqlandi, xabar yuborilmadi.',
       }
     }
 
-    // 2. Atomic live Telegram process + window discovery, PID/exePath binding, focus & UIA verification.
-    // Never trusts a stale cached PID/HWND across separate helper calls!
+    // 2. Canonical live Telegram window binding (shared with APP_CONTROL), focus, search & UIA verification.
+    // Never trusts stale cached PID/HWND; PID comes strictly from GetWindowThreadProcessId(hwnd).
+    const adapterExpectedPid = callerExplicitBinding ? callerExpectedPid : appRegistryPid
+    const adapterExpectedHwnd = callerExplicitBinding ? callerExpectedHwnd : 0
     const aliases = plan.isSelfChat
       ? (plan.searchAliases ?? ['Saved Messages', 'Избранное', 'Saqlangan xabarlar'])
       : [plan.contact]
-    const execRes = await this.runner({
+    let execRes
+    try {
+      execRes = await this.runner({
       input: {
+        correlationId,
         exePath: plan.exePath ?? '',
-        expectedHwnd: Number(launchRes.hwnd),
-        expectedPid: Number(launchRes.pid),
+        appRegistryPid: appRegistryPid ?? 0,
+        expectedHwnd: adapterExpectedHwnd ?? 0,
+        expectedPid: adapterExpectedPid ?? 0,
+        callerExplicitBinding,
         contact: plan.contact,
         aliases,
         isSelfChat: Boolean(plan.isSelfChat),
@@ -1160,11 +1508,14 @@ export class TelegramAdapter {
           [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
           [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
           [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+          [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
           [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
           [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
           [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
           [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+          [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
           [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+          [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
           [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextLengthW")] public static extern int GetWindowTextLength(IntPtr h);
           [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextW")] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);
           public struct RECT { public int Left, Top, Right, Bottom; }
@@ -1189,78 +1540,76 @@ export class TelegramAdapter {
           }
         }
 "@
-        # 1. Discover ALL currently running Telegram processes matching verified exePath.
-        $wantExe = ([string]$Params.exePath).ToLower()
-        $tgProcs = @(Get-Process -Name 'Telegram' -ErrorAction SilentlyContinue | Where-Object {
-          if (-not $wantExe -or -not $_.Path) { return $true }
-          return ($_.Path.ToLower() -eq $wantExe)
-        })
-        if ($tgProcs.Count -eq 0) {
-          @{ ok = $false; code = 'telegram_process_not_found' } | ConvertTo-Json -Compress
-          exit 0
-        }
-        $pidSet = @{}
-        foreach ($p in $tgProcs) { $pidSet[[int]$p.Id] = $p }
-
-        # 2. Enumerate top-level windows owned ONLY by verified Telegram PIDs.
-        $script:tgWins = New-Object System.Collections.Generic.List[object]
-        $cb = [TgWin32+EnumProc]{
-          param($h, $l)
-          [uint32]$wpid = 0
-          [void][TgWin32]::GetWindowThreadProcessId($h, [ref]$wpid)
-          if ($pidSet.ContainsKey([int]$wpid) -and [TgWin32]::IsWindowVisible($h)) {
-            $area = [TgWin32]::Area($h)
-            $title = [TgWin32]::Title($h)
-            if ($area -gt 10000 -or $title) {
-              $script:tgWins.Add(@{ hwnd = [int64]$h; pid = [int]$wpid; title = $title; area = [int64]$area })
-            }
-          }
-          return $true
-        }
-        [void][TgWin32]::EnumWindows($cb, [IntPtr]::Zero)
-
-        # Prefer exact expected HWND/PID binding when supplied; never silently switch to another window/PID.
-        $wantHwnd = [int64]$Params.expectedHwnd
-        $wantPid = [int]$Params.expectedPid
-        $chosen = $null
-        if ($wantHwnd -gt 0 -and $wantPid -gt 0) {
-          $chosen = $script:tgWins | Where-Object { $_.hwnd -eq $wantHwnd -and $_.pid -eq $wantPid } | Select-Object -First 1
-          if (-not $chosen) {
-            @{ ok = $false; status = 'FAILED'; stage = 'observe'; code = 'target_pid_mismatch'; expectedPid = $wantPid; expectedHwnd = $wantHwnd; foundCount = $script:tgWins.Count } | ConvertTo-Json -Compress
-            exit 0
-          }
-        } else {
-          $chosen = $script:tgWins | Where-Object { $_.title } | Sort-Object { -$_.area } | Select-Object -First 1
-          if (-not $chosen) { $chosen = $script:tgWins | Sort-Object { -$_.area } | Select-Object -First 1 }
-        }
-        if (-not $chosen) {
-          @{ ok = $false; code = 'telegram_window_unavailable'; tgProcessCount = $tgProcs.Count } | ConvertTo-Json -Compress
+        # 1–2. Resolve SINGLE canonical Telegram binding (including hidden tray windows!).
+${PS_CANONICAL_TELEGRAM_BINDING_HELPER}
+        $canon = Resolve-CanonicalTelegramBinding -WantExe ([string]$Params.exePath) -ExpectedPid ([int]$Params.expectedPid) -ExpectedHwnd ([int64]$Params.expectedHwnd) -CallerExplicitBinding ([bool]$Params.callerExplicitBinding) -IncludeHidden $true
+        if (-not $canon.ok) {
+          @{
+            ok = $false
+            status = 'FAILED'
+            windowStatus = [string]$canon.windowStatus
+            stage = 'observe'
+            code = [string]$canon.code
+            expectedPid = [int]$canon.expectedPid
+            expectedHwnd = [int64]$canon.expectedHwnd
+            hwndOwnerPid = [int]$canon.hwndOwnerPid
+            selectedHwnd = [int64]$canon.selectedHwnd
+            expectedHwndExists = $canon.expectedHwndExists
+            expectedHwndOwnerPid = $canon.expectedHwndOwnerPid
+            executablePath = [string]$canon.executablePath
+            windowClass = [string]$canon.windowClass
+            visible = [bool]$canon.visible
+            iconic = [bool]$canon.iconic
+            cloaked = [bool]$canon.cloaked
+            telegramProcessCount = [int]$canon.telegramProcessCount
+            telegramTopLevelWindowCount = [int]$canon.telegramTopLevelWindowCount
+            distinctOwnerPids = $canon.distinctOwnerPids
+            allWindows = $canon.allWindows
+            bindingCreatedAt = [string]$canon.bindingCreatedAt
+          } | ConvertTo-Json -Depth 4 -Compress
           exit 0
         }
 
-        $hwnd = [IntPtr]([int64]$chosen.hwnd)
-        $boundPid = [int]$chosen.pid
+        $hwnd = [IntPtr]([int64]$canon.hwnd)
+        $boundPid = [int]$canon.pid
         [uint32]$verifyPid = 0
         [void][TgWin32]::GetWindowThreadProcessId($hwnd, [ref]$verifyPid)
-        if (-not [TgWin32]::IsWindow($hwnd) -or [int]$verifyPid -ne $boundPid -or -not $pidSet.ContainsKey([int]$verifyPid)) {
-          @{ ok = $false; code = 'target_pid_mismatch'; expectedPid = [int]$Params.expectedPid; actualPid = [int]$verifyPid } | ConvertTo-Json -Compress
+        if (-not [TgWin32]::IsWindow($hwnd) -or [int]$verifyPid -ne $boundPid) {
+          @{ ok = $false; status = 'FAILED'; windowStatus = 'FAILED'; stage = 'observe'; code = 'target_pid_mismatch'; expectedPid = $boundPid; hwndOwnerPid = [int]$verifyPid; selectedHwnd = [int64]$hwnd; telegramProcessCount = [int]$canon.telegramProcessCount; telegramTopLevelWindowCount = [int]$canon.telegramTopLevelWindowCount; bindingCreatedAt = [string]$canon.bindingCreatedAt } | ConvertTo-Json -Compress
           exit 0
         }
 
-        # 3. Focus verified main Telegram window and strictly revalidate foreground HWND + owning PID.
-        [void][TgWin32]::ShowWindow($hwnd, [TgWin32]::SW_RESTORE)
-        [void][TgWin32]::BringWindowToTop($hwnd)
-        [void][TgWin32]::SetForegroundWindow($hwnd)
-        Start-Sleep -Milliseconds 250
-        $fg = [TgWin32]::GetForegroundWindow()
-        [uint32]$fgPid = 0
-        if ($fg -ne [IntPtr]::Zero) { [void][TgWin32]::GetWindowThreadProcessId($fg, [ref]$fgPid) }
-        if ($fg -ne $hwnd -or [int]$fgPid -ne $boundPid) {
-          @{ ok = $false; code = 'focus_lost'; expectedHwnd = [int64]$hwnd; actualFgHwnd = [int64]$fg; expectedPid = $boundPid; actualFgPid = [int]$fgPid; windowTitle = [TgWin32]::Title($hwnd) } | ConvertTo-Json -Compress
+        # 3. Restore from tray if hidden/minimized/cloaked & verify ALL 6 signals (IsWindow, PID, Visible, !Iconic, !Cloaked, Foreground)!
+        $restRes = Restore-CanonicalTelegramWindow -Hwnd ([int64]$hwnd) -ExpectedPid $boundPid
+        if (-not $restRes.ok) {
+          @{
+            ok = $false
+            status = 'FAILED'
+            windowStatus = [string]$restRes.windowStatus
+            activationResult = [string]$restRes.activationResult
+            visible = [bool]$restRes.visible
+            iconic = [bool]$restRes.iconic
+            cloaked = [bool]$restRes.cloaked
+            isForeground = [bool]$restRes.isForeground
+            stage = 'restore_window'
+            code = [string]$restRes.code
+            pid = $boundPid
+            hwnd = [int64]$hwnd
+            hwndOwnerPid = [int]$restRes.hwndOwnerPid
+            selectedHwnd = [int64]$hwnd
+            expectedPid = [int]$canon.expectedPid
+            executablePath = [string]$canon.executablePath
+            windowClass = [string]$canon.windowClass
+            windowTitle = [TgWin32]::Title($hwnd)
+            telegramProcessCount = [int]$canon.telegramProcessCount
+            telegramTopLevelWindowCount = [int]$canon.telegramTopLevelWindowCount
+            bindingCreatedAt = [string]$canon.bindingCreatedAt
+          } | ConvertTo-Json -Compress
           exit 0
         }
 
         # 4. Validate exact normalized GetWindowTextW title using canonical regex (identical to JS normalizeTelegramChatTitle).
+        #    If another chat is open (e.g. Saved Messages) and this is a real send, safely search & select the EXACT recipient!
 ${PS_NORMALIZE_TITLE_HELPER}
         $actualTitle = [TgWin32]::Title($hwnd)
         $normTitle = Normalize-TgTitle $actualTitle
@@ -1269,6 +1618,250 @@ ${PS_NORMALIZE_TITLE_HELPER}
           $na = Normalize-TgTitle ([string]$a)
           if ($na) { $allowedSet[$na] = $true }
         }
+        $searchedAndOpened = $false
+        if (-not $allowedSet.ContainsKey($normTitle) -and -not [bool]$Params.focusOnly) {
+          function Invoke-SafeClick([int]$cx, [int]$cy) {
+            $hitPt = New-Object TgWin32+POINT
+            $hitPt.X = $cx; $hitPt.Y = $cy
+            $wfp = [TgWin32]::WindowFromPoint($hitPt)
+            $wfpRoot = if ($wfp -ne [IntPtr]::Zero) { [TgWin32]::GetAncestor($wfp, [TgWin32]::GA_ROOT) } else { [IntPtr]::Zero }
+            [uint32]$wfpPid = 0
+            if ($wfpRoot -ne [IntPtr]::Zero) { [void][TgWin32]::GetWindowThreadProcessId($wfpRoot, [ref]$wfpPid) }
+            if ($wfpRoot -ne $hwnd -or [int]$wfpPid -ne $boundPid) { return $false }
+            $savedCur = New-Object TgWin32+POINT
+            $hasCur = [TgWin32]::GetCursorPos([ref]$savedCur)
+            try {
+              [void][TgWin32]::SetCursorPos($cx, $cy)
+              Start-Sleep -Milliseconds 30
+              [TgWin32]::mouse_event([TgWin32]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 25
+              [TgWin32]::mouse_event([TgWin32]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+            } finally {
+              if ($hasCur) { [void][TgWin32]::SetCursorPos($savedCur.X, $savedCur.Y) }
+            }
+            return $true
+          }
+          function Find-GlobalSearchInput($winRoot, $wrRef) {
+            if ($null -eq $winRoot) { return $null }
+            $wW = [Math]::Max(1, $wrRef.Right - $wrRef.Left)
+            $wH = [Math]::Max(1, $wrRef.Bottom - $wrRef.Top)
+            $nodes = $null
+            try {
+              $nodes = $winRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+              return $null
+            } catch {
+              return $null
+            }
+            if ($null -eq $nodes) { return $null }
+            $best = $null; $bestScore = -1
+            $cnt = [Math]::Min($nodes.Count, 800)
+            for ($si = 0; $si -lt $cnt; $si++) {
+              try {
+                $sel = $nodes.Item($si)
+                $sc = $sel.Current
+                if ($sc.IsOffscreen -or $sc.IsPassword -or -not $sc.IsEnabled) { continue }
+                $said = [string]$sc.AutomationId; $scls = [string]$sc.ClassName
+                $sct = if ($sc.ControlType) { [string]$sc.ControlType.ProgrammaticName } else { '' }
+                if ($said -match 'HistoryView::ChatWidget') { continue }
+                if ($said -match '(?:^|[.\s])Ui::InputField$' -or $scls -eq 'Ui::InputField' -or $sct -like '*Edit*') {
+                  $sbr = $sc.BoundingRectangle
+                  if ($sbr.IsEmpty -or [double]::IsNaN($sbr.Left) -or [double]::IsInfinity($sbr.Left) -or $sbr.Width -lt 20 -or $sbr.Height -lt 10) { continue }
+                  $rx = (($sbr.Left + ($sbr.Width / 2)) - $wrRef.Left) / $wW
+                  $ry = (($sbr.Top + ($sbr.Height / 2)) - $wrRef.Top) / $wH
+                  if ($rx -lt 0.80 -and $ry -lt 0.25) {
+                    $score = 0
+                    if ($said -match 'SearchWidget' -or $scls -match 'SearchWidget') { $score += 20 }
+                    if ($said -match 'InputField' -or $scls -eq 'Ui::InputField') { $score += 10 }
+                    if ($sct -like '*Edit*') { $score += 4 }
+                    if ($rx -lt 0.40) { $score += 5 }
+                    if ($ry -lt 0.16) { $score += 5 }
+                    if ($score -gt $bestScore) { $bestScore = $score; $best = $sel }
+                  }
+                }
+              } catch [System.Windows.Automation.ElementNotAvailableException] {
+                continue
+              } catch {
+                continue
+              }
+            }
+            return $best
+          }
+
+          # Pre-send bounded UIA retry with fresh AutomationElement.FromHandle() on every attempt
+          # and HWND/PID re-verification. Recovers cleanly from ElementNotAvailableException while
+          # Telegram's Qt UIA tree rebuilds. NEVER retries after typing or ENTER!
+          $srWr = New-Object TgWin32+RECT
+          $searchEl = $null
+          $searchBackClicked = $false
+          $uiaStaleCount = 0
+          $searchRetryDelays = @(0, 250, 400, 600, 800)
+          foreach ($sDelay in $searchRetryDelays) {
+            if ($sDelay -gt 0) { Start-Sleep -Milliseconds $sDelay }
+            [uint32]$chkPid = 0
+            if (-not [TgWin32]::IsWindow($hwnd)) { break }
+            [void][TgWin32]::GetWindowThreadProcessId($hwnd, [ref]$chkPid)
+            if ([int]$chkPid -ne $boundPid) { break }
+            $srRoot = $null
+            try {
+              $srRoot = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+              [void][TgWin32]::GetWindowRect($hwnd, [ref]$srWr)
+              $searchEl = Find-GlobalSearchInput $srRoot $srWr
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+              $uiaStaleCount++
+              $srRoot = $null
+              $searchEl = $null
+            } catch {
+              $uiaStaleCount++
+              $srRoot = $null
+              $searchEl = $null
+            }
+            if ($searchEl) { break }
+
+            # Narrow single-column layout: click TopBar Back button once if global search is hidden behind active chat.
+            if (-not $searchBackClicked -and $null -ne $srRoot) {
+              try {
+                $allTmp = $srRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                $tmpLim = [Math]::Min($allTmp.Count, 500)
+                for ($bi = 0; $bi -lt $tmpLim; $bi++) {
+                  try {
+                    $bel = $allTmp.Item($bi); $bc = $bel.Current
+                    if ($bc.IsOffscreen) { continue }
+                    $baid = [string]$bc.AutomationId
+                    $bnm = [string]$bc.Name
+                    if ($baid -match 'HistoryView::TopBarWidget' -and ($bnm -match '^(Назад|Back|Orqaga)$')) {
+                      $bbr = $bc.BoundingRectangle
+                      if (-not $bbr.IsEmpty -and $bbr.Width -gt 4 -and $bbr.Height -gt 4) {
+                        $bcx = [int][Math]::Round($bbr.Left + ($bbr.Width / 2))
+                        $bcy = [int][Math]::Round($bbr.Top + ($bbr.Height / 2))
+                        $searchBackClicked = $true
+                        if (Invoke-SafeClick $bcx $bcy) {
+                          Start-Sleep -Milliseconds 300
+                          $srRoot = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+                          [void][TgWin32]::GetWindowRect($hwnd, [ref]$srWr)
+                          $searchEl = Find-GlobalSearchInput $srRoot $srWr
+                        }
+                        break
+                      }
+                    }
+                  } catch { continue }
+                }
+              } catch { $uiaStaleCount++ }
+              if ($searchEl) { break }
+            }
+          }
+
+          if (-not $searchEl) {
+            @{ ok = $false; status = 'FAILED'; stage = 'search_recipient'; code = if ($uiaStaleCount -gt 0) { 'telegram_uia_transient' } else { 'search_input_not_found' }; uiaStaleCount = $uiaStaleCount; pid = $boundPid; hwnd = [int64]$hwnd; windowTitle = $actualTitle; normalizedWindowTitle = $normTitle } | ConvertTo-Json -Compress
+            exit 0
+          }
+
+          # Focus global search box safely, paste exact contact name (Unicode-safe), inspect results!
+          $sbr = $searchEl.Current.BoundingRectangle
+          $scx = [int][Math]::Round($sbr.Left + ($sbr.Width / 2))
+          $scy = [int][Math]::Round($sbr.Top + ($sbr.Height / 2))
+          $searchQuery = if ([bool]$Params.isSelfChat) { 'Saved Messages' } else { [string]$Params.contact }
+          $savedClipS = $null; $hadClipS = $false
+          try {
+            if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+              $savedClipS = [System.Windows.Forms.Clipboard]::GetText()
+              $hadClipS = $true
+            }
+          } catch {}
+          try {
+            $focusedS = $false
+            try { if ($searchEl.Current.IsKeyboardFocusable) { $searchEl.SetFocus(); $focusedS = $true } } catch {}
+            if (-not $focusedS) {
+              if (-not (Invoke-SafeClick $scx $scy)) {
+                @{ ok = $false; status = 'FAILED'; stage = 'search_recipient'; code = 'focus_lost'; pid = $boundPid; hwnd = [int64]$hwnd } | ConvertTo-Json -Compress
+                exit 0
+              }
+            }
+            Start-Sleep -Milliseconds 120
+            $fgS = [TgWin32]::GetForegroundWindow()
+            if ($fgS -ne $hwnd) {
+              @{ ok = $false; status = 'FAILED'; stage = 'search_recipient'; code = 'focus_lost'; pid = $boundPid; hwnd = [int64]$hwnd } | ConvertTo-Json -Compress
+              exit 0
+            }
+            [System.Windows.Forms.Clipboard]::SetText($searchQuery)
+            Start-Sleep -Milliseconds 60
+            [System.Windows.Forms.SendKeys]::SendWait('^a')
+            Start-Sleep -Milliseconds 50
+            [System.Windows.Forms.SendKeys]::SendWait('^v')
+            Start-Sleep -Milliseconds 700
+
+            # Scan left-panel search result entries for EXACT normalized match (NEVER substring / NEVER blind Enter!).
+            [void][TgWin32]::GetWindowRect($hwnd, [ref]$srWr)
+            $swW = [Math]::Max(1, $srWr.Right - $srWr.Left)
+            $swH = [Math]::Max(1, $srWr.Bottom - $srWr.Top)
+            $resNodes = $srRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $resLim = [Math]::Min($resNodes.Count, 1200)
+            $matchesRaw = New-Object System.Collections.Generic.List[object]
+            for ($ri = 0; $ri -lt $resLim; $ri++) {
+              $rel = $resNodes.Item($ri); $rc = $rel.Current
+              if ($rc.IsOffscreen -or $rc.IsPassword) { continue }
+              $raid = [string]$rc.AutomationId
+              if ($raid -match 'HistoryView::ChatWidget' -or $raid -match 'Ui::InputField') { continue }
+              $rct = if ($rc.ControlType) { [string]$rc.ControlType.ProgrammaticName } else { '' }
+              if (-not ($rct -like '*ListItem*' -or $rct -like '*DataItem*' -or $rct -like '*Button*' -or $rct -like '*Text*')) { continue }
+              $rbr = $rc.BoundingRectangle
+              if ($rbr.IsEmpty -or [double]::IsNaN($rbr.Left) -or [double]::IsInfinity($rbr.Left) -or $rbr.Width -lt 20 -or $rbr.Height -lt 10) { continue }
+              $rrx = (($rbr.Left + ($rbr.Width / 2)) - $srWr.Left) / $swW
+              $rry = (($rbr.Top + ($rbr.Height / 2)) - $srWr.Top) / $swH
+              # Compact Telegram search overlays can place the exact contact row to the right of 55% of the window.
+              # Keep the vertical result band and exact normalized-name match; widen only the horizontal bound.
+              if ($rrx -gt 0.90 -or $rry -lt 0.10 -or $rry -gt 0.96) { continue }
+              $rnm = [string]$rc.Name
+              if (-not $rnm) { continue }
+              $firstLine = ($rnm -split "[\r\n]")[0]
+              $rNorm = Normalize-TgTitle $firstLine
+              if ($rNorm -and $allowedSet.ContainsKey($rNorm)) {
+                $matchesRaw.Add(@{
+                  cx = [int][Math]::Round($rbr.Left + ($rbr.Width / 2))
+                  cy = [int][Math]::Round($rbr.Top + ($rbr.Height / 2))
+                  ct = $rct
+                  area = [double]($rbr.Width * $rbr.Height)
+                })
+              }
+            }
+            # Deduplicate nested elements representing the same result row (vertical distance <= 24px).
+            $rows = New-Object System.Collections.Generic.List[object]
+            foreach ($m in ($matchesRaw | Sort-Object { $_.cy }, { -$_.area })) {
+              $dup = $false
+              foreach ($ex in $rows) {
+                if ([Math]::Abs($ex.cy - $m.cy) -le 24) { $dup = $true; break }
+              }
+              if (-not $dup) { $rows.Add($m) }
+            }
+
+            if ($rows.Count -eq 0) {
+              [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}')
+              @{ ok = $false; status = 'FAILED'; stage = 'search_recipient'; code = 'contact_not_found'; pid = $boundPid; hwnd = [int64]$hwnd; searchMatchCount = 0 } | ConvertTo-Json -Compress
+              exit 0
+            }
+            if ($rows.Count -gt 1) {
+              [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}')
+              @{ ok = $false; status = 'FAILED'; stage = 'search_recipient'; code = 'ambiguous_contact'; pid = $boundPid; hwnd = [int64]$hwnd; searchMatchCount = $rows.Count } | ConvertTo-Json -Compress
+              exit 0
+            }
+            if (-not (Invoke-SafeClick $rows[0].cx $rows[0].cy)) {
+              [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}')
+              @{ ok = $false; status = 'FAILED'; stage = 'search_recipient'; code = 'focus_lost'; pid = $boundPid; hwnd = [int64]$hwnd } | ConvertTo-Json -Compress
+              exit 0
+            }
+            Start-Sleep -Milliseconds 500
+            $searchedAndOpened = $true
+          } finally {
+            try {
+              if ($hadClipS -and $null -ne $savedClipS) { [System.Windows.Forms.Clipboard]::SetText($savedClipS) }
+              else { [System.Windows.Forms.Clipboard]::Clear() }
+            } catch {}
+          }
+
+          $actualTitle = [TgWin32]::Title($hwnd)
+          $normTitle = Normalize-TgTitle $actualTitle
+        }
+
         if (-not $allowedSet.ContainsKey($normTitle)) {
           @{
             ok = $false
@@ -1279,6 +1872,7 @@ ${PS_NORMALIZE_TITLE_HELPER}
             hwnd = [int64]$hwnd
             windowTitle = $actualTitle
             normalizedWindowTitle = $normTitle
+            searchedAndOpened = [bool]$searchedAndOpened
           } | ConvertTo-Json -Compress
           exit 0
         }
@@ -1703,6 +2297,7 @@ ${PS_NORMALIZE_TITLE_HELPER}
           focusMethod = $focusMethod
           clickPointSource = $clickPointSource
           focusVerified = $true
+          searchedAndOpened = [bool]$searchedAndOpened
           beforeMatches = $beforeMatches
           afterMatches = $afterMatches
           uiaDescendantCount = $descCount
@@ -1712,15 +2307,64 @@ ${PS_NORMALIZE_TITLE_HELPER}
           windowTitle = [TgWin32]::Title($hwnd)
         } | ConvertTo-Json -Compress
       `,
+      })
+    } catch (runnerErr) {
+      // Never leak raw PowerShell stack traces, temp .ps1 paths, or ElementNotAvailableException into chat/TTS!
+      execRes = {
+        ok: false,
+        status: 'FAILED',
+        stage: 'uia_error',
+        code: 'telegram_uia_transient',
+        verified: false,
+        internalError: String(runnerErr?.message ?? runnerErr).slice(0, 240),
+      }
+    }
+
+    const binding = buildCanonicalBindingMetadata({
+      correlationId,
+      appRegistryPid,
+      adapterExpectedPid,
+      rawBinding: {
+        pid: execRes?.pid ?? null,
+        hwnd: execRes?.hwnd ?? execRes?.selectedHwnd ?? null,
+        hwndOwnerPid: execRes?.hwndOwnerPid ?? execRes?.actualPid ?? execRes?.pid ?? null,
+        selectedHwnd: execRes?.selectedHwnd ?? execRes?.hwnd ?? null,
+        expectedHwnd: execRes?.expectedHwnd ?? adapterExpectedHwnd ?? null,
+        expectedHwndExists: execRes?.expectedHwndExists,
+        expectedHwndOwnerPid: execRes?.expectedHwndOwnerPid,
+        executablePath: execRes?.executablePath ?? plan.exePath ?? '',
+        windowClass: execRes?.windowClass ?? launchRes?.windowClass ?? null,
+        windowStatus: execRes?.windowStatus ?? launchRes?.windowStatus ?? null,
+        visible: typeof execRes?.visible === 'boolean' ? execRes.visible : launchRes?.windowVisible,
+        iconic: typeof execRes?.iconic === 'boolean' ? execRes.iconic : launchRes?.iconic,
+        cloaked: typeof execRes?.cloaked === 'boolean' ? execRes.cloaked : launchRes?.cloaked,
+        activationResult: execRes?.activationResult ?? launchRes?.activationResult ?? null,
+        telegramProcessCount: execRes?.telegramProcessCount ?? 0,
+        telegramTopLevelWindowCount: execRes?.telegramTopLevelWindowCount ?? 0,
+        distinctOwnerPids: execRes?.distinctOwnerPids ?? [],
+        bindingCreatedAt: execRes?.bindingCreatedAt ?? null,
+      },
+      normalizedTitle: normalizeTelegramChatTitle(execRes?.windowTitle ?? launchRes?.windowTitle ?? ''),
     })
 
     // Construct ALL Uzbek user-facing strings inside Node.js UTF-8 (ZERO U+FFFD!).
+    const pidPair = adapterExpectedPid || binding.hwndOwnerPid
+      ? ` (kutilgan PID: ${adapterExpectedPid ?? 'yo‘q'}, haqiqiy HWND egasi PID: ${binding.hwndOwnerPid ?? 'yo‘q'}, oyna: ${binding.selectedHwnd ?? 'yo‘q'})`
+      : ''
     const ERROR_UZ = {
       telegram_process_not_found: 'Telegram Desktop jarayoni topilmadi.',
       telegram_window_unavailable: 'Telegram Desktop asosiy oynasi ko‘rinmadi (tray ichida yoki yopiq).',
-      target_pid_mismatch: 'Telegram oynasining PID identifikatori mos kelmadi — xavfsizlik uchun xabar yuborilmadi.',
+      ambiguous_telegram_instances: `Bir nechta Telegram Desktop jarayoni aniqlandi (${binding.distinctOwnerPids.join(', ')}) — xavfsizlik uchun xabar yuborilmadi.`,
+      target_pid_mismatch: `Telegram oynasining PID identifikatori mos kelmadi${pidPair} — xavfsizlik uchun xabar yuborilmadi.`,
+      tray_restore_failed: 'Telegram jarayoni ishlamoqda, lekin tray’dan asosiy oynasini tiklab bo‘lmadi — xabar yuborilmadi.',
+      foreground_activation_denied: 'Telegram oynasi tiklandi, lekin Windows foreground holatiga o‘tkazishni rad etdi — xabar yuborilmadi.',
+      stale_hwnd: 'Telegram oynasining HWND qiymati eskirgan — xabar yuborilmadi.',
       focus_lost: 'Telegram oynasi foreground holatiga o‘tmadi — xabar yuborilmadi.',
       wrong_active_chat: `Boshqa chat ochiq. "${plan.contact}" tanlanmagani uchun xabar yuborilmadi.`,
+      search_input_not_found: 'Telegram qidiruv maydoni topilmadi — kontaktni ochib bo‘lmadi.',
+      telegram_uia_transient: 'Telegram bilan aloqa vaqtincha uzildi. Xabar yuborilganini tekshirish kerak.',
+      contact_not_found: `Telegram qidiruvida "${plan.contact}" kontakti aniq topilmadi — xabar yuborilmadi.`,
+      ambiguous_contact: `Telegram qidiruvida "${plan.contact}" bo‘yicha bir nechta mos kontakt topildi — xavfsizlik uchun yuborilmadi.`,
       search_overlay_active: 'Telegram qidiruv oynasi faol — xabar yuborilmadi.',
       input_not_found: 'Telegram xabar kiritish maydoni (InputField) topilmadi.',
       ambiguous_chat_widget: 'Bir nechta ChatWidget topildi — xavfsizlik uchun xabar yuborilmadi.',
@@ -1755,8 +2399,12 @@ ${PS_NORMALIZE_TITLE_HELPER}
       contact: plan.contact,
       isSelfChat: Boolean(plan.isSelfChat),
       messageLength: plan.messageLength,
+      binding,
+      bindingSource: BINDING_SOURCE,
       ...execRes,
       status,
+      deliveryStatus: status === 'SUCCESS' ? 'DELIVERED_VERIFIED' : status,
+      windowStatus: execRes?.windowStatus ?? launchRes?.windowStatus ?? (status === 'SUCCESS' ? 'WINDOW_READY' : 'FAILED'),
       ...(cleanErr ? { error: cleanErr } : {}),
       ...(cleanNote ? { note: cleanNote } : {}),
       verified: status === 'SUCCESS',
@@ -1765,6 +2413,753 @@ ${PS_NORMALIZE_TITLE_HELPER}
         : (status === 'UNCERTAIN' || status === 'FOCUS_OK' || status === 'COMPLETED')
           ? 'completed'
           : 'failed',
+    }
+  }
+
+  /**
+   * Delete one or more exact outgoing Telegram messages via Windows UIA context menu.
+   *
+   * Strict safety & honesty invariants:
+   *   - NEVER conflates `for_me` and `for_everyone`.
+   *   - If `scope === 'for_everyone'` and Telegram's confirmation dialog does NOT expose
+   *     an explicit "Also delete for ..." / "Delete for everyone" option, cancels via
+   *     Escape and returns FAILED (`delete_for_everyone_unavailable`). NEVER silently falls
+   *     back to Delete for me!
+   *   - Requires exact recipient/chat match + exact message text match. Never deletes
+   *     unrelated or unverified messages.
+   *   - Verifies bubble disappearance (`afterMatches < beforeMatches`) before returning SUCCESS.
+   */
+  async deleteMessage({
+    contact,
+    message,
+    messageType = 'text',
+    scope = 'for_everyone',
+    count = 1,
+    isSelfChat = false,
+    expectedPid = null,
+    expectedHwnd = null,
+    signal,
+  } = {}) {
+    const cleanContact = String(contact ?? '').trim()
+    const cleanMsg = String(message ?? '').trim()
+    const reqScope = scope === 'for_me' ? 'for_me' : 'for_everyone'
+    const wantCount = Math.max(1, Math.min(5, Math.floor(Number(count) || 1)))
+
+    if (!cleanContact && !isSelfChat) {
+      return { ok: false, state: 'failed', verified: false, status: 'FAILED', code: 'missing_recipient', error: 'Aniq kontakt nomi ko‘rsatilmagan.' }
+    }
+    if (!cleanMsg) {
+      return { ok: false, state: 'failed', verified: false, status: 'FAILED', code: 'missing_message_id', error: 'O‘chiriladigan xabar matni yoki identifikatori topilmadi — taxminan o‘chirilmadi.' }
+    }
+    const targetLabel = isSelfChat ? 'Saved Messages' : cleanContact
+    const now = Date.now()
+    this._pruneRecent(now)
+    const delKey = `del::${targetLabel.toLowerCase()}::${reqScope}::${cleanMsg}::${wantCount}`
+    if (this._recentSends.has(delKey)) {
+      return {
+        ok: true,
+        state: 'verified',
+        verified: false,
+        duplicateSuppressed: true,
+        status: 'DUPLICATE_SUPPRESSED',
+        code: 'duplicate_delete_suppressed',
+        error: 'Bu o‘chirish so‘rovi yaqinda bajarildi — takrorlanmadi.',
+      }
+    }
+
+    await this.appRegistry.discover({ signal })
+    const tg = this.appRegistry.resolve('telegram')
+    if (!tg) {
+      return { ok: false, state: 'failed', verified: false, status: 'FAILED', code: 'telegram_not_found', error: 'Telegram Desktop o‘rnatilmagan.' }
+    }
+    if (process.platform !== 'win32') {
+      return { ok: false, state: 'failed', verified: false, status: 'FAILED', code: 'unsupported_platform', error: 'Telegram xabar o‘chirish faqat Windows tizimida ishlaydi.' }
+    }
+
+    const aliases = isSelfChat ? [...SELF_CHAT_ALIASES] : [cleanContact]
+    let execRes
+    try {
+      execRes = await this.runner({
+      input: {
+        exePath: tg.exePath,
+        contact: targetLabel,
+        aliases,
+        isSelfChat: Boolean(isSelfChat),
+        message: cleanMsg,
+        messageType: String(messageType || 'text'),
+        scope: reqScope,
+        count: wantCount,
+        expectedPid: expectedPid ? Number(expectedPid) : 0,
+        expectedHwnd: expectedHwnd ? Number(expectedHwnd) : 0,
+      },
+      timeoutMs: 20_000,
+      signal,
+      script: `
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+        Add-Type -TypeDefinition @"
+        using System;
+        using System.Text;
+        using System.Runtime.InteropServices;
+        public static class TgDelWin32 {
+          public delegate bool EnumProc(IntPtr h, IntPtr l);
+          [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+          [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+          [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+          [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+          [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+          [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+          [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint gaFlags);
+          [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+          [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+          [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+          [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder sb, int max);
+          [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder sb, int max);
+          [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+          [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+          public const uint GA_ROOT = 2;
+          public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+          public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+          public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+          public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+          public static string Title(IntPtr h) { var sb = new StringBuilder(512); GetWindowTextW(h, sb, sb.Capacity); return sb.ToString(); }
+        }
+"@
+        ${PS_CANONICAL_TELEGRAM_BINDING_HELPER}
+        ${PS_NORMALIZE_TITLE_HELPER}
+        ${PS_TELEGRAM_BUBBLE_HELPERS}
+        $canon = Resolve-CanonicalTelegramBinding -WantExe ([string]$Params.exePath) -ExpectedPid ([int]$Params.expectedPid) -ExpectedHwnd ([int64]$Params.expectedHwnd) -IncludeHidden $true
+        if (-not $canon.ok) {
+          @{ ok = $false; status = 'FAILED'; code = [string]$canon.code; pid = [int]$canon.pid; hwnd = [int64]$canon.hwnd } | ConvertTo-Json -Compress
+          exit 0
+        }
+        $boundPid = [int]$canon.pid
+        $hwnd = [IntPtr]([int64]$canon.hwnd)
+        $restRes = Restore-CanonicalTelegramWindow -Hwnd ([int64]$hwnd) -ExpectedPid $boundPid -ExePath ([string]$Params.exePath)
+        if (-not $restRes.ok -and -not ($restRes.visible -and -not $restRes.iconic -and -not $restRes.cloaked)) {
+          @{ ok = $false; status = 'FAILED'; code = [string]$restRes.code; pid = $boundPid; hwnd = [int64]$hwnd } | ConvertTo-Json -Compress
+          exit 0
+        }
+        $allowedSet = @{}
+        foreach ($a in $Params.aliases) { $na = Normalize-TgTitle ([string]$a); if ($na) { $allowedSet[$na] = $true } }
+        function Invoke-SafeMouse([int]$cx, [int]$cy, [bool]$rightClick) {
+          $pt = New-Object TgDelWin32+POINT; $pt.X = $cx; $pt.Y = $cy
+          $wfp = [TgDelWin32]::WindowFromPoint($pt)
+          $wr = if ($wfp -ne [IntPtr]::Zero) { [TgDelWin32]::GetAncestor($wfp, [TgDelWin32]::GA_ROOT) } else { [IntPtr]::Zero }
+          [uint32]$wp = 0; if ($wr -ne [IntPtr]::Zero) { [void][TgDelWin32]::GetWindowThreadProcessId($wr, [ref]$wp) }
+          if ([int]$wp -ne $boundPid) { return $false }
+          $saved = New-Object TgDelWin32+POINT; $had = [TgDelWin32]::GetCursorPos([ref]$saved)
+          try {
+            [void][TgDelWin32]::SetCursorPos($cx, $cy)
+            Start-Sleep -Milliseconds 30
+            if ($rightClick) {
+              [TgDelWin32]::mouse_event([TgDelWin32]::MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 25
+              [TgDelWin32]::mouse_event([TgDelWin32]::MOUSEEVENTF_RIGHTUP, 0, 0, 0, [UIntPtr]::Zero)
+            } else {
+              [TgDelWin32]::mouse_event([TgDelWin32]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 25
+              [TgDelWin32]::mouse_event([TgDelWin32]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+            }
+          } finally { if ($had) { [void][TgDelWin32]::SetCursorPos($saved.X, $saved.Y) } }
+          return $true
+        }
+        $actualTitle = [TgDelWin32]::Title($hwnd)
+        $normTitle = Normalize-TgTitle $actualTitle
+        if (-not $allowedSet.ContainsKey($normTitle)) {
+          $searchQ = if ([bool]$Params.isSelfChat) { 'Saved Messages' } else { [string]$Params.contact }
+          [void](Open-TgExactChat $hwnd $boundPid $searchQ $allowedSet { param($cx,$cy,$rc) Invoke-SafeMouse $cx $cy $rc })
+          $actualTitle = [TgDelWin32]::Title($hwnd)
+          $normTitle = Normalize-TgTitle $actualTitle
+        }
+        if (-not $allowedSet.ContainsKey($normTitle)) {
+          @{ ok = $false; status = 'FAILED'; code = 'wrong_active_chat'; pid = $boundPid; hwnd = [int64]$hwnd; normalizedWindowTitle = $normTitle } | ConvertTo-Json -Compress
+          exit 0
+        }
+        function Find-MessageBubbles($winRoot, [string]$wantText) {
+          $list = New-Object System.Collections.Generic.List[object]
+          if ($null -eq $winRoot) { return @() }
+          $all = $null
+          try {
+            $all = $winRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+          } catch [System.Windows.Automation.ElementNotAvailableException] {
+            return @()
+          } catch {
+            return @()
+          }
+          if ($null -eq $all) { return @() }
+          $wr = New-Object TgDelWin32+RECT
+          [void][TgDelWin32]::GetWindowRect($hwnd, [ref]$wr)
+          $winW = [Math]::Max(1, $wr.Right - $wr.Left)
+          $winH = [Math]::Max(1, $wr.Bottom - $wr.Top)
+          $lim = [Math]::Min($all.Count, 2000)
+          for ($i = 0; $i -lt $lim; $i++) {
+            try {
+              $el = $all.Item($i); $c = $el.Current
+              if ($c.IsOffscreen -or $c.IsPassword) { continue }
+              $ct = if ($c.ControlType) { [string]$c.ControlType.ProgrammaticName } else { '' }
+              if (-not ($ct -like '*ListItem*' -or $ct -like '*DataItem*' -or $ct -like '*Text*' -or $ct -like '*Document*' -or $ct -like '*Custom*')) { continue }
+              $aid = [string]$c.AutomationId
+              if ($aid -match 'SearchWidget' -or $aid -match 'Ui::InputField' -or $aid -match 'TopBarWidget') { continue }
+              $nm = [string]$c.Name
+              if (-not $nm -or $nm.IndexOf($wantText, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+              $br = $c.BoundingRectangle
+              if ($br.IsEmpty -or [double]::IsNaN($br.Left) -or [double]::IsInfinity($br.Left) -or $br.Width -lt 10 -or $br.Height -lt 10) { continue }
+              if ($br.Width -gt ($winW * 0.90) -or $br.Height -gt ($winH * 0.60)) { continue }
+              $list.Add(@{ el = $el; cx = [int][Math]::Round($br.Left + ($br.Width / 2)); cy = [int][Math]::Round($br.Top + ($br.Height / 2)); top = [double]$br.Top; area = [double]($br.Width * $br.Height); inChatList = ($aid -match 'HistoryView::ListWidget|HistoryView::ChatWidget') })
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+              continue
+            } catch {
+              continue
+            }
+          }
+          $chatOnly = @($list | Where-Object { $_.inChatList })
+          $chosen = if ($chatOnly.Count -gt 0) { $chatOnly } else { $list }
+          return @($chosen | Sort-Object { -$_.top }, { $_.area })
+        }
+        $wantMsg = [string]$Params.message
+        $wantCount = [int]$Params.count
+        $reqScope = [string]$Params.scope
+        $bRes = Find-TgMessageBubbles $hwnd $wantMsg
+        $before = @($bRes.items)
+        if ($before.Count -eq 0) {
+          @{ ok = $false; status = 'FAILED'; code = 'message_not_found'; pid = $boundPid; hwnd = [int64]$hwnd; beforeMatches = 0; rawTextHits = [int]$bRes.rawTextHits; rejectedRect = [int]$bRes.rejectedRect; descCount = [int]$bRes.descCount; deletedCount = 0 } | ConvertTo-Json -Compress
+          exit 0
+        }
+        $deletedCount = 0
+        $forEveryoneConfirmed = $false
+        $limit = [Math]::Min($wantCount, $before.Count)
+        for ($dIdx = 0; $dIdx -lt $limit; $dIdx++) {
+          $curRes = Find-TgMessageBubbles $hwnd $wantMsg
+          $curBubbles = @($curRes.items)
+          if ($curBubbles.Count -eq 0) { break }
+          $target = $curBubbles[0]
+          if (-not (Invoke-SafeMouse $target.cx $target.cy $true)) {
+            @{ ok = $false; status = 'FAILED'; code = 'focus_lost'; pid = $boundPid; hwnd = [int64]$hwnd; beforeMatches = $before.Count; deletedCount = $deletedCount } | ConvertTo-Json -Compress
+            exit 0
+          }
+          # Direct-HWND popup search owned by Telegram PID (fast, never capped by RootElement!).
+          $delMenuItem = $null
+          foreach ($md in @(180, 260, 400)) {
+            Start-Sleep -Milliseconds $md
+            $delMenuItem = Find-TgPopupElement $boundPid '(MenuItem|Button)' '^(Delete|Удалить|O[''\u2018\u2019\u02BC\u02BB]?chirish)$'
+            if ($delMenuItem) { break }
+          }
+          if (-not $delMenuItem) {
+            try { [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}') } catch {}
+            @{ ok = $false; status = 'FAILED'; code = 'delete_menu_not_found'; pid = $boundPid; hwnd = [int64]$hwnd; beforeMatches = $before.Count; deletedCount = $deletedCount } | ConvertTo-Json -Compress
+            exit 0
+          }
+          $mbr = $null
+          try { $mbr = $delMenuItem.Current.BoundingRectangle } catch {}
+          if ($null -eq $mbr -or $mbr.IsEmpty) {
+            try { [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}') } catch {}
+            @{ ok = $false; status = 'FAILED'; code = 'delete_click_failed'; pid = $boundPid; hwnd = [int64]$hwnd; beforeMatches = $before.Count; deletedCount = $deletedCount } | ConvertTo-Json -Compress
+            exit 0
+          }
+          if (-not (Invoke-SafeMouse ([int][Math]::Round($mbr.Left + $mbr.Width / 2)) ([int][Math]::Round($mbr.Top + $mbr.Height / 2)) $false)) {
+            try { [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}') } catch {}
+            @{ ok = $false; status = 'FAILED'; code = 'delete_click_failed'; pid = $boundPid; hwnd = [int64]$hwnd; beforeMatches = $before.Count; deletedCount = $deletedCount } | ConvertTo-Json -Compress
+            exit 0
+          }
+          $alsoCb = $null
+          $alsoCbMatchMode = 'none'
+          $confirmBtn = $null
+          $alsoRe = '(Also delete for|Delete for everyone|Delete also for|Также удалить|Удалить\s+(?:также\s+)?(?:для|у)\s+(?:всех|обоих)|Удалить\s+у\s+всех|Shuningdek.*o[''\u2018\u2019\u02BC\u02BB]?chir|Ikkala tomon|ham\s+uchun)'
+          $confirmRe = '^\s*&?(Delete|Удалить|O[''\u2018\u2019\u02BC\u02BB]?chirish)\s*$'
+          foreach ($wd in @(200, 300, 450)) {
+            Start-Sleep -Milliseconds $wd
+            if (-not $alsoCb) {
+              $alsoCb = Find-TgPopupElement $boundPid '(CheckBox|RadioButton|Button|Custom|Text)' $alsoRe -mainHwnd $hwnd -PreferEnd
+              if ($alsoCb) { $alsoCbMatchMode = 'name_regex' }
+            }
+            if (-not $confirmBtn) {
+              $confirmBtn = Find-TgPopupElement $boundPid '(Button|MenuItem|Custom)' $confirmRe -mainHwnd $hwnd -PreferEnd
+            }
+            # Qt Telegram Desktop fallback: some Qt builds render the "Also delete for <name>" Ui::Checkbox
+            # with an empty or non-matching UIA Name right above the modal Delete button.
+            # STRICT: only accept when confirmBtn IS visible and EXACTLY 1 visible CheckBox sits within 200px above it.
+            if (-not $alsoCb -and $confirmBtn) {
+              try {
+                $cfBr = $confirmBtn.Current.BoundingRectangle
+                $mRoot = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+                $mAll = $mRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                $cbCands = New-Object System.Collections.Generic.List[object]
+                $mCnt = [int]$mAll.Count
+                $mStart = [Math]::Max(0, $mCnt - 2600)
+                for ($ci = ($mCnt - 1); $ci -ge $mStart; $ci--) {
+                  try {
+                    $ce = $mAll.Item($ci); $cc = $ce.Current
+                    if ($cc.IsOffscreen -or $cc.IsPassword) { continue }
+                    $cct = if ($cc.ControlType) { [string]$cc.ControlType.ProgrammaticName } else { '' }
+                    $ccls = [string]$cc.ClassName
+                    $caid = [string]$cc.AutomationId
+                    if (-not ($cct -like '*CheckBox*' -or $ccls -match 'Checkbox' -or $caid -match 'Checkbox')) { continue }
+                    $cbr = $cc.BoundingRectangle
+                    if ($cbr.IsEmpty -or $cbr.Width -lt 8 -or $cbr.Height -lt 8) { continue }
+                    if (-not $cfBr.IsEmpty -and $cbr.Top -le $cfBr.Top -and ($cfBr.Top - $cbr.Top) -le 220 -and [Math]::Abs(($cbr.Left + $cbr.Width/2) - ($cfBr.Left + $cfBr.Width/2)) -le 360) {
+                      $cbCands.Add($ce)
+                    }
+                  } catch { continue }
+                }
+                if ($cbCands.Count -eq 1) {
+                  $alsoCb = $cbCands[0]
+                  $alsoCbMatchMode = 'modal_single_checkbox'
+                }
+              } catch {}
+            }
+            if (($reqScope -ne 'for_everyone' -or $alsoCb) -and $confirmBtn) { break }
+          }
+          if ($reqScope -eq 'for_everyone') {
+            if (-not $alsoCb) {
+              # Safe structural-only modal diagnostic (ZERO chat text/names logged!).
+              $modalDiag = @()
+              try {
+                $dRoot = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+                $dAll = $dRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                $dCnt = [int]$dAll.Count
+                $dFrom = [Math]::Max(0, $dCnt - 35)
+                for ($di = ($dCnt - 1); $di -ge $dFrom; $di--) {
+                  try {
+                    $de = $dAll.Item($di); $dc = $de.Current
+                    $dct = if ($dc.ControlType) { [string]$dc.ControlType.ProgrammaticName } else { '' }
+                    $dnm = [string]$dc.Name
+                    $dbr = $dc.BoundingRectangle
+                    $dTp = $null
+                    $hasToggle = $false
+                    try { $hasToggle = $de.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$dTp) } catch {}
+                    $modalDiag += @{
+                      idx = $di
+                      ct = $dct
+                      cls = [string]$dc.ClassName
+                      aidTail = if ($dc.AutomationId -and $dc.AutomationId.Length -gt 48) { $dc.AutomationId.Substring($dc.AutomationId.Length - 48) } else { [string]$dc.AutomationId }
+                      off = [bool]$dc.IsOffscreen
+                      hasToggle = [bool]$hasToggle
+                      nameLen = if ($dnm) { $dnm.Length } else { 0 }
+                      isDelWord = [bool]($dnm -match '(Delete|Удалить|Отмена|Cancel|O[''\u2018\u2019\u02BC\u02BB]?chir|Bekor)')
+                      isAlsoWord = [bool]($dnm -match '(Также|Also|всех|everyone|Shuningdek|Ikkala)')
+                      rect = if ($dbr.IsEmpty) { 'empty' } else { "$([int]$dbr.Left),$([int]$dbr.Top),$([int]$dbr.Width)x$([int]$dbr.Height)" }
+                    }
+                  } catch { continue }
+                }
+                @{
+                  at = [DateTime]::UtcNow.ToString('o')
+                  descCount = $dCnt
+                  confirmBtnFound = [bool]($null -ne $confirmBtn)
+                  tail = $modalDiag
+                } | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $env:USERPROFILE '.jarvis\tg-delete-modal-diag.json') -Encoding UTF8
+              } catch {}
+              try { [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}') } catch {}
+              @{
+                ok = $false
+                status = 'FAILED'
+                code = 'delete_for_everyone_unavailable'
+                pid = $boundPid
+                hwnd = [int64]$hwnd
+                beforeMatches = $before.Count
+                deletedCount = $deletedCount
+                confirmBtnFound = [bool]($null -ne $confirmBtn)
+                alsoCbFound = $false
+                alsoCbMatchMode = $alsoCbMatchMode
+                modalScanCap = 2600
+              } | ConvertTo-Json -Compress
+              exit 0
+            }
+            $cbBr = $null
+            $cbClickEl = $alsoCb
+            $tp = $null
+            try { $tp = $alsoCb.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern) } catch {}
+            if ($null -eq $tp) {
+              try {
+                $pWalk = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+                $parentEl = $pWalk.GetParent($alsoCb)
+                if ($null -ne $parentEl) {
+                  $tpP = $null
+                  if ($parentEl.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tpP)) {
+                    $tp = $tpP
+                    $cbClickEl = $parentEl
+                  }
+                }
+              } catch {}
+            }
+            try { $cbBr = $cbClickEl.Current.BoundingRectangle } catch {}
+            $isChecked = $false
+            if ($null -ne $tp) {
+              try { $isChecked = ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) } catch {}
+            }
+            if (-not $isChecked) {
+              $toggledViaPattern = $false
+              if ($null -ne $tp) {
+                try {
+                  $tp.Toggle()
+                  Start-Sleep -Milliseconds 150
+                  $toggledViaPattern = ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On)
+                } catch {}
+              }
+              if (-not $toggledViaPattern) {
+                $cbClickX = if ($null -ne $cbBr -and -not $cbBr.IsEmpty) { [int][Math]::Round($cbBr.Left + [Math]::Min(14, $cbBr.Width / 2)) } else { 0 }
+                $cbClickY = if ($null -ne $cbBr -and -not $cbBr.IsEmpty) { [int][Math]::Round($cbBr.Top + $cbBr.Height / 2) } else { 0 }
+                if ($cbClickX -le 0 -or $cbClickY -le 0 -or -not (Invoke-SafeMouse $cbClickX $cbClickY $false)) {
+                  try { [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}') } catch {}
+                  @{ ok = $false; status = 'FAILED'; code = 'delete_scope_toggle_failed'; pid = $boundPid; hwnd = [int64]$hwnd; beforeMatches = $before.Count; deletedCount = $deletedCount } | ConvertTo-Json -Compress
+                  exit 0
+                }
+                Start-Sleep -Milliseconds 180
+              }
+            }
+            $forEveryoneConfirmed = $true
+          }
+          if (-not $confirmBtn) {
+            try { [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}') } catch {}
+            @{ ok = $false; status = 'FAILED'; code = 'delete_confirm_not_found'; pid = $boundPid; hwnd = [int64]$hwnd; beforeMatches = $before.Count; deletedCount = $deletedCount } | ConvertTo-Json -Compress
+            exit 0
+          }
+          $cbr = $null
+          try { $cbr = $confirmBtn.Current.BoundingRectangle } catch {}
+          if ($null -eq $cbr -or $cbr.IsEmpty -or -not (Invoke-SafeMouse ([int][Math]::Round($cbr.Left + $cbr.Width / 2)) ([int][Math]::Round($cbr.Top + $cbr.Height / 2)) $false)) {
+            @{ ok = $false; status = 'FAILED'; code = 'delete_confirm_click_failed'; pid = $boundPid; hwnd = [int64]$hwnd; beforeMatches = $before.Count; deletedCount = $deletedCount } | ConvertTo-Json -Compress
+            exit 0
+          }
+          Start-Sleep -Milliseconds 450
+          $deletedCount++
+        }
+        $afterRes = Find-TgMessageBubbles $hwnd $wantMsg
+        $after = @($afterRes.items)
+        $removed = ($before.Count - $after.Count)
+        $verified = ($removed -ge 1 -and ($reqScope -ne 'for_everyone' -or $forEveryoneConfirmed))
+        @{
+          ok = [bool]$verified
+          status = if ($verified) { 'SUCCESS' } else { 'FAILED' }
+          code = if ($verified) { 'deleted_verified' } else { 'delete_not_verified' }
+          verified = [bool]$verified
+          scope = $reqScope
+          forEveryoneOptionConfirmed = [bool]$forEveryoneConfirmed
+          beforeMatches = $before.Count
+          afterMatches = $after.Count
+          removedCount = $removed
+          pid = $boundPid
+          hwnd = [int64]$hwnd
+        } | ConvertTo-Json -Compress
+      `,
+      })
+    } catch (runnerErr) {
+      const msg = String(runnerErr?.message ?? runnerErr).replace(/jarvis-ps-[\w-]+\.ps1/gi, 'ps1').slice(0, 200)
+      console.warn('[tg-delete] transient error:', msg)
+      execRes = {
+        ok: false,
+        status: 'FAILED',
+        code: 'telegram_uia_transient',
+        verified: false,
+        internalError: msg,
+      }
+    }
+
+    const verified = Boolean(execRes?.ok && execRes?.verified === true)
+    if (verified) this._recentSends.set(delKey, Date.now())
+    if (!verified && execRes?.code) {
+      console.warn('[tg-delete]', execRes.code, {
+        confirmBtnFound: execRes.confirmBtnFound ?? null,
+        alsoCbFound: execRes.alsoCbFound ?? null,
+        beforeMatches: execRes.beforeMatches ?? null,
+        rawTextHits: execRes.rawTextHits ?? null,
+        rejectedRect: execRes.rejectedRect ?? null,
+      })
+    }
+
+    const DELETE_ERR_UZ = {
+      wrong_active_chat: `Boshqa chat ochiq — "${targetLabel}" chatidan xabar o‘chirilmadi.`,
+      message_not_found: 'O‘chiriladigan aniq xabar topilmadi — boshqa xabarlarga tegilmadi.',
+      delete_menu_not_found: 'Telegram xabar menyusi (Delete) topilmadi.',
+      delete_for_everyone_unavailable: 'Telegram ushbu xabar uchun ikkala tomon uchun o‘chirish imkonini bermadi — faqat o‘zim uchun o‘chirish bajarilmadi.',
+      delete_confirm_not_found: 'Telegram tasdiqlash tugmasi topilmadi.',
+      delete_not_verified: 'Xabarni o‘chirish amali bajarildi, lekin chatdan yo‘qolgani tasdiqlanmadi.',
+      telegram_uia_transient: 'Telegram bilan aloqa vaqtincha uzildi. Xabar holatini qayta tekshirish kerak.',
+    }
+
+    return {
+      appId: 'telegram',
+      contact: targetLabel,
+      scope: reqScope,
+      messageType,
+      ...execRes,
+      ok: verified,
+      verified,
+      state: verified ? 'verified' : 'failed',
+      status: verified ? 'DELETED_VERIFIED' : 'FAILED',
+      recipientDeviceVerified: false, // Honest: we verify Telegram Desktop UI only, never recipient's phone.
+      ...(verified
+        ? {
+            note: reqScope === 'for_everyone'
+              ? 'Xabar Telegram Desktop’da ikkala tomon uchun o‘chirildi va chatdan yo‘qolgani tasdiqlandi.'
+              : 'Xabar Telegram Desktop’da faqat siz uchun o‘chirildi va chatdan yo‘qolgani tasdiqlandi.',
+          }
+        : {
+            error: execRes?.error || DELETE_ERR_UZ[execRes?.code] || 'Xabarni ikkala tomon uchun o‘chira olmadim. Telegram bu amalni tasdiqlamadi.',
+          }),
+    }
+  }
+
+  /**
+   * Edit a specific outgoing Telegram Desktop message via UIA context menu.
+   * Strictly verifies exact recipient, bubble existence, clipboard integrity,
+   * and post-edit bubble replacement before reporting verified=true.
+   */
+  async editMessage({
+    contact,
+    oldMessage,
+    newMessage,
+    isSelfChat = false,
+    expectedPid = null,
+    expectedHwnd = null,
+    signal,
+  } = {}) {
+    const cleanContact = String(contact ?? '').trim()
+    const cleanOld = String(oldMessage ?? '').trim()
+    const cleanNew = String(newMessage ?? '').trim()
+    if (!cleanContact && !isSelfChat) {
+      return { ok: false, state: 'failed', verified: false, status: 'FAILED', code: 'missing_recipient', error: 'Aniq kontakt nomi ko‘rsatilmagan.' }
+    }
+    if (!cleanOld) {
+      return { ok: false, state: 'failed', verified: false, status: 'FAILED', code: 'missing_message_id', error: 'Tahrirlanadigan eski xabar matni ko‘rsatilmagan.' }
+    }
+    if (!cleanNew) {
+      return { ok: false, state: 'failed', verified: false, status: 'FAILED', code: 'missing_new_message', error: 'Yangi xabar matni bo‘sh.' }
+    }
+    const targetLabel = isSelfChat ? 'Saved Messages' : cleanContact
+    await this.appRegistry.discover({ signal })
+    const tg = this.appRegistry.resolve('telegram')
+    if (!tg) {
+      return { ok: false, state: 'failed', verified: false, status: 'FAILED', code: 'telegram_not_found', error: 'Telegram Desktop o‘rnatilmagan.' }
+    }
+    if (process.platform !== 'win32') {
+      return { ok: false, state: 'failed', verified: false, status: 'FAILED', code: 'unsupported_platform', error: 'Telegram xabar tahrirlash faqat Windows tizimida ishlaydi.' }
+    }
+    const aliases = isSelfChat ? [...SELF_CHAT_ALIASES] : [cleanContact]
+    let execRes
+    try {
+      execRes = await this.runner({
+        input: {
+          exePath: tg.exePath,
+          contact: targetLabel,
+          aliases,
+          isSelfChat: Boolean(isSelfChat),
+          oldMessage: cleanOld,
+          newMessage: cleanNew,
+          expectedPid: expectedPid ? Number(expectedPid) : 0,
+          expectedHwnd: expectedHwnd ? Number(expectedHwnd) : 0,
+        },
+        timeoutMs: 20_000,
+        signal,
+        script: `
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public static class TgEditWin32 {
+            public delegate bool EnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+            [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint gaFlags);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder sb, int max);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder sb, int max);
+            [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+            public const uint GA_ROOT = 2;
+            public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+            public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+            public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+            public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+            public static string Title(IntPtr h) { var sb = new StringBuilder(512); GetWindowTextW(h, sb, sb.Capacity); return sb.ToString(); }
+          }
+"@
+          ${PS_CANONICAL_TELEGRAM_BINDING_HELPER}
+          ${PS_NORMALIZE_TITLE_HELPER}
+          ${PS_TELEGRAM_BUBBLE_HELPERS}
+          $canon = Resolve-CanonicalTelegramBinding -WantExe ([string]$Params.exePath) -ExpectedPid ([int]$Params.expectedPid) -ExpectedHwnd ([int64]$Params.expectedHwnd) -IncludeHidden $true
+          if (-not $canon.ok) {
+            @{ ok = $false; status = 'FAILED'; code = [string]$canon.code } | ConvertTo-Json -Compress
+            exit 0
+          }
+          $boundPid = [int]$canon.pid
+          $hwnd = [IntPtr]([int64]$canon.hwnd)
+          $restRes = Restore-CanonicalTelegramWindow -Hwnd ([int64]$hwnd) -ExpectedPid $boundPid -ExePath ([string]$Params.exePath)
+          if (-not $restRes.ok -and -not ($restRes.visible -and -not $restRes.iconic -and -not $restRes.cloaked)) {
+            @{ ok = $false; status = 'FAILED'; code = [string]$restRes.code } | ConvertTo-Json -Compress
+            exit 0
+          }
+          $allowedSet = @{}
+          foreach ($a in $Params.aliases) { $na = Normalize-TgTitle ([string]$a); if ($na) { $allowedSet[$na] = $true } }
+          function Invoke-SafeMouse([int]$cx, [int]$cy, [bool]$rightClick) {
+            $pt = New-Object TgEditWin32+POINT; $pt.X = $cx; $pt.Y = $cy
+            $wfp = [TgEditWin32]::WindowFromPoint($pt)
+            $wr = if ($wfp -ne [IntPtr]::Zero) { [TgEditWin32]::GetAncestor($wfp, [TgEditWin32]::GA_ROOT) } else { [IntPtr]::Zero }
+            [uint32]$wp = 0; if ($wr -ne [IntPtr]::Zero) { [void][TgEditWin32]::GetWindowThreadProcessId($wr, [ref]$wp) }
+            if ([int]$wp -ne $boundPid) { return $false }
+            $saved = New-Object TgEditWin32+POINT; $had = [TgEditWin32]::GetCursorPos([ref]$saved)
+            try {
+              [void][TgEditWin32]::SetCursorPos($cx, $cy)
+              Start-Sleep -Milliseconds 30
+              if ($rightClick) {
+                [TgEditWin32]::mouse_event([TgEditWin32]::MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 25
+                [TgEditWin32]::mouse_event([TgEditWin32]::MOUSEEVENTF_RIGHTUP, 0, 0, 0, [UIntPtr]::Zero)
+              } else {
+                [TgEditWin32]::mouse_event([TgEditWin32]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 25
+                [TgEditWin32]::mouse_event([TgEditWin32]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+              }
+            } finally { if ($had) { [void][TgEditWin32]::SetCursorPos($saved.X, $saved.Y) } }
+            return $true
+          }
+          $normTitle = Normalize-TgTitle ([TgEditWin32]::Title($hwnd))
+          if (-not $allowedSet.ContainsKey($normTitle)) {
+            $searchQ = if ([bool]$Params.isSelfChat) { 'Saved Messages' } else { [string]$Params.contact }
+            [void](Open-TgExactChat $hwnd $boundPid $searchQ $allowedSet { param($cx,$cy,$rc) Invoke-SafeMouse $cx $cy $rc })
+            $normTitle = Normalize-TgTitle ([TgEditWin32]::Title($hwnd))
+          }
+          if (-not $allowedSet.ContainsKey($normTitle)) {
+            @{ ok = $false; status = 'FAILED'; code = 'wrong_active_chat'; normalizedWindowTitle = $normTitle } | ConvertTo-Json -Compress
+            exit 0
+          }
+          function Find-Bubbles($winRoot, [string]$wantText) {
+            $list = New-Object System.Collections.Generic.List[object]
+            if ($null -eq $winRoot) { return @() }
+            try {
+              $all = $winRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+              $wr = New-Object TgEditWin32+RECT
+              [void][TgEditWin32]::GetWindowRect($hwnd, [ref]$wr)
+              $winW = [Math]::Max(1, $wr.Right - $wr.Left)
+              $winH = [Math]::Max(1, $wr.Bottom - $wr.Top)
+              $lim = [Math]::Min($all.Count, 2000)
+              for ($i = 0; $i -lt $lim; $i++) {
+                try {
+                  $el = $all.Item($i); $c = $el.Current
+                  if ($c.IsOffscreen -or $c.IsPassword) { continue }
+                  $ct = if ($c.ControlType) { [string]$c.ControlType.ProgrammaticName } else { '' }
+                  if (-not ($ct -like '*ListItem*' -or $ct -like '*DataItem*' -or $ct -like '*Text*' -or $ct -like '*Document*' -or $ct -like '*Custom*')) { continue }
+                  $aid = [string]$c.AutomationId
+                  if ($aid -match 'SearchWidget' -or $aid -match 'Ui::InputField' -or $aid -match 'TopBarWidget') { continue }
+                  $nm = [string]$c.Name
+                  if (-not $nm -or $nm.IndexOf($wantText, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+                  $br = $c.BoundingRectangle
+                  if ($br.IsEmpty -or [double]::IsNaN($br.Left) -or [double]::IsInfinity($br.Left) -or $br.Width -lt 10 -or $br.Height -lt 10) { continue }
+                  if ($br.Width -gt ($winW * 0.90) -or $br.Height -gt ($winH * 0.60)) { continue }
+                  $list.Add(@{ cx = [int][Math]::Round($br.Left + ($br.Width / 2)); cy = [int][Math]::Round($br.Top + ($br.Height / 2)); top = [double]$br.Top; area = [double]($br.Width * $br.Height); inChatList = ($aid -match 'HistoryView::ListWidget|HistoryView::ChatWidget') })
+                } catch { continue }
+              }
+            } catch {}
+            $chatOnly = @($list | Where-Object { $_.inChatList })
+            $chosen = if ($chatOnly.Count -gt 0) { $chatOnly } else { $list }
+            return @($chosen | Sort-Object { -$_.top }, { $_.area })
+          }
+          $oldTxt = [string]$Params.oldMessage
+          $newTxt = [string]$Params.newMessage
+          $oldRes = Find-TgMessageBubbles $hwnd $oldTxt
+          $newRes = Find-TgMessageBubbles $hwnd $newTxt
+          $beforeOld = @($oldRes.items)
+          $beforeNew = @($newRes.items)
+          if ($beforeOld.Count -eq 0) {
+            @{ ok = $false; status = 'FAILED'; code = 'message_not_found'; rawTextHits = [int]$oldRes.rawTextHits; rejectedRect = [int]$oldRes.rejectedRect; descCount = [int]$oldRes.descCount } | ConvertTo-Json -Compress
+            exit 0
+          }
+          $target = $beforeOld[0]
+          if (-not (Invoke-SafeMouse $target.cx $target.cy $true)) {
+            @{ ok = $false; status = 'FAILED'; code = 'focus_lost' } | ConvertTo-Json -Compress
+            exit 0
+          }
+          $editItem = $null
+          foreach ($md in @(180, 260, 400)) {
+            Start-Sleep -Milliseconds $md
+            $editItem = Find-TgPopupElement $boundPid '(MenuItem|Button)' '^(Edit|Изменить|Tahrirlash)$'
+            if ($editItem) { break }
+          }
+          if (-not $editItem) {
+            try { [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}') } catch {}
+            @{ ok = $false; status = 'FAILED'; code = 'edit_not_allowed' } | ConvertTo-Json -Compress
+            exit 0
+          }
+          $ebr = $null
+          try { $ebr = $editItem.Current.BoundingRectangle } catch {}
+          if ($null -eq $ebr -or $ebr.IsEmpty -or -not (Invoke-SafeMouse ([int][Math]::Round($ebr.Left + $ebr.Width / 2)) ([int][Math]::Round($ebr.Top + $ebr.Height / 2)) $false)) {
+            try { [System.Windows.Forms.SendKeys]::SendWait('{ESCAPE}') } catch {}
+            @{ ok = $false; status = 'FAILED'; code = 'edit_click_failed' } | ConvertTo-Json -Compress
+            exit 0
+          }
+          Start-Sleep -Milliseconds 220
+          $savedClip = $null; $hadClip = $false
+          try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $savedClip = [System.Windows.Forms.Clipboard]::GetText(); $hadClip = $true } } catch {}
+          try {
+            [System.Windows.Forms.Clipboard]::SetText($newTxt)
+            Start-Sleep -Milliseconds 80
+            if ([System.Windows.Forms.Clipboard]::GetText() -cne $newTxt) {
+              @{ ok = $false; status = 'FAILED'; code = 'clipboard_verify_failed' } | ConvertTo-Json -Compress
+              exit 0
+            }
+            if ([TgEditWin32]::GetForegroundWindow() -ne $hwnd) {
+              @{ ok = $false; status = 'FAILED'; code = 'focus_lost' } | ConvertTo-Json -Compress
+              exit 0
+            }
+            [System.Windows.Forms.SendKeys]::SendWait('^a')
+            Start-Sleep -Milliseconds 60
+            [System.Windows.Forms.SendKeys]::SendWait('^v')
+            Start-Sleep -Milliseconds 120
+            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          } finally {
+            Start-Sleep -Milliseconds 150
+            try {
+              if ($hadClip -and $null -ne $savedClip) { [System.Windows.Forms.Clipboard]::SetText($savedClip) }
+              else { [System.Windows.Forms.Clipboard]::Clear() }
+            } catch {}
+          }
+          Start-Sleep -Milliseconds 650
+          $afterNewRes = Find-TgMessageBubbles $hwnd $newTxt
+          $afterNew = @($afterNewRes.items)
+          $verified = ($afterNew.Count -gt $beforeNew.Count)
+          @{
+            ok = [bool]$verified
+            status = if ($verified) { 'EDITED_VERIFIED' } else { 'FAILED' }
+            code = if ($verified) { 'edited_verified' } else { 'edit_not_verified' }
+            verified = [bool]$verified
+          } | ConvertTo-Json -Compress
+        `,
+      })
+    } catch (runnerErr) {
+      const msg = String(runnerErr?.message ?? runnerErr).replace(/jarvis-ps-[\w-]+\.ps1/gi, 'ps1').slice(0, 200)
+      console.warn('[tg-delete] transient error:', msg)
+      execRes = {
+        ok: false,
+        status: 'FAILED',
+        code: 'telegram_uia_transient',
+        verified: false,
+        internalError: msg,
+      }
+    }
+    const verified = Boolean(execRes?.ok && execRes?.verified === true)
+    const EDIT_ERR_UZ = {
+      wrong_active_chat: `Boshqa chat ochiq — "${targetLabel}" chatidagi xabar tahrirlanmadi.`,
+      message_not_found: 'Tahrirlanadigan aniq xabar topilmadi.',
+      edit_not_allowed: 'Telegram bu xabarni tahrirlashga ruxsat bermadi.',
+      edit_not_verified: 'Xabarni tahrirlash tasdiqlanmadi.',
+      telegram_uia_transient: 'Telegram bilan aloqa vaqtincha uzildi. Xabarni tahrirlash tasdiqlanmadi.',
+    }
+    return {
+      appId: 'telegram',
+      contact: targetLabel,
+      ...execRes,
+      ok: verified,
+      verified,
+      state: verified ? 'verified' : 'failed',
+      status: verified ? 'EDITED_VERIFIED' : 'FAILED',
+      ...(verified
+        ? { note: 'Xabar tahrirlandi va tasdiqlandi.' }
+        : { error: execRes?.error || EDIT_ERR_UZ[execRes?.code] || 'Xabarni tahrirlash tasdiqlanmadi.' }),
     }
   }
 }

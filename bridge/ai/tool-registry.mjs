@@ -18,6 +18,15 @@ import { dirname, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { pathProblem } from '../policy.mjs'
 import { vetTarget } from '../net.mjs'
+import { fetchTopNews } from '../web-news.mjs'
+import { fetchWeather } from '../web-weather.mjs'
+import { fetchFootballData } from '../web-football.mjs'
+import { fetchCurrencyRates } from '../web-currency.mjs'
+import { fetchInternetSpeed } from '../web-speedtest.mjs'
+import { defaultGmailService } from '../gmail/gmail-service.mjs'
+import { openTelegramChat } from '../windows/telegram-open-chat.mjs'
+import { checkTelegramInbox } from '../windows/telegram-inbox.mjs'
+import { createAndOpenDocument } from '../windows/doc-creator.mjs'
 import { redactSecrets } from './errors.mjs'
 import {
   APPROVED_WINDOWS_APPS,
@@ -41,6 +50,7 @@ import {
 } from '../windows/capabilities.mjs'
 import { defaultAppRegistry } from '../windows/app-registry.mjs'
 import { defaultTelegramAdapter, validateTelegramMessageRequest } from '../windows/telegram-adapter.mjs'
+import { defaultBrowserController } from '../windows/browser-controller.mjs'
 import {
   DEFAULT_FILE_BACKUP_DIR,
   DEFAULT_FILE_BACKUP_LOG,
@@ -151,10 +161,20 @@ export class ToolRegistry {
     auditLogger = null,
     appRegistry = defaultAppRegistry,
     telegramAdapter = defaultTelegramAdapter,
+    browserController = defaultBrowserController,
     getAppState = () => ({}),
     openUrlFn = null,
     openAppFn = null,
     readClipboardFn = safeReadClipboard,
+    webNewsFn = fetchTopNews,
+    weatherFn = fetchWeather,
+    footballFn = fetchFootballData,
+    currencyFn = fetchCurrencyRates,
+    speedtestFn = fetchInternetSpeed,
+    gmailService = defaultGmailService,
+    openTelegramChatFn = openTelegramChat,
+    checkTelegramInboxFn = checkTelegramInbox,
+    createDocFn = createAndOpenDocument,
     winDeps = {},
     extraTools = [],
   }) {
@@ -170,10 +190,20 @@ export class ToolRegistry {
     this.audit = auditLogger
     this.appRegistry = appRegistry
     this.telegramAdapter = telegramAdapter
+    this.browserController = browserController
     this.getAppState = getAppState
     this.openUrlFn = openUrlFn
     this.openAppFn = openAppFn
     this.readClipboardFn = readClipboardFn
+    this.webNewsFn = webNewsFn
+    this.weatherFn = weatherFn
+    this.footballFn = footballFn
+    this.currencyFn = currencyFn
+    this.speedtestFn = speedtestFn
+    this.gmailService = gmailService
+    this.openTelegramChatFn = openTelegramChatFn
+    this.checkTelegramInboxFn = checkTelegramInboxFn
+    this.createDocFn = createDocFn
     this.winDeps = winDeps
     this.tools = new Map()
     this._inFlightDispatches = new Set()
@@ -207,7 +237,7 @@ export class ToolRegistry {
     }))
   }
 
-  async execute(name, args = {}, { signal = null } = {}) {
+  async execute(name, args = {}, { signal = null, ownerConfirmedEmail = false } = {}) {
     const startedAt = Date.now()
     const def = this.tools.get(name)
     if (!def) {
@@ -222,7 +252,7 @@ export class ToolRegistry {
         verification: { verified: false, state: 'failed' },
         error: 'Unknown or unapproved tool.',
       })
-      return { ok: false, state: 'failed', verified: false, error: `Unknown or unapproved tool "${name}".` }
+      return { ok: false, state: 'failed', verified: false, code: 'unknown_tool', error: 'Bu so‘rov uchun mos vosita topilmadi.' }
     }
 
     if (signal?.aborted) {
@@ -241,8 +271,19 @@ export class ToolRegistry {
       return { ok: false, state: 'cancelled', verified: false, error: 'Tool call cancelled before start.' }
     }
 
+    if (def.name === 'telegram_send_message' || def.name === 'telegram_prepare_message') {
+      const normalized = { ...(args ?? {}) }
+      if ((!normalized.contact || (typeof normalized.contact === 'string' && !normalized.contact.trim()))) {
+        const alias = normalized.contact_name ?? normalized.recipient
+        if (typeof alias === 'string' && alias.trim()) normalized.contact = alias.trim()
+      }
+      delete normalized.contact_name
+      delete normalized.recipient
+      args = normalized
+    }
+
     let effectiveRisk = def.risk
-    let policyTier = null
+    let policyTier = def.policyTier ?? null
     if (typeof def.resolvePolicy === 'function') {
       try {
         const resolvedPolicy = await def.resolvePolicy(args ?? {}, { signal })
@@ -282,6 +323,7 @@ export class ToolRegistry {
       reason: def.approvalReason ? def.approvalReason(args) : def.description,
       args,
       allowWrites: this.allowWrites,
+      ownerConfirmed: ownerConfirmedEmail === true,
     })
 
     if (!decision.approved) {
@@ -309,7 +351,7 @@ export class ToolRegistry {
     }
 
     try {
-      const result = await def.execute(args ?? {}, { signal })
+      const result = await def.execute(args ?? {}, { signal, ownerConfirmedEmail })
       // Phase 2.2.2 invariant: missing `verified` ALWAYS defaults to FALSE!
       const { state, verified } = evaluateToolVerification(result)
       const outcomeOk = !(result && typeof result === 'object' && result.ok === false)
@@ -322,7 +364,20 @@ export class ToolRegistry {
         status: outcomeOk ? 'ok' : 'error',
         durationMs: Date.now() - startedAt,
         args,
-        verification: { verified, state: outcomeOk ? state : (result.state ?? 'failed') },
+        verification: {
+          verified,
+          state: outcomeOk ? state : (result.state ?? 'failed'),
+          ...(def.name === 'telegram_send_message' && outcomeOk && verified
+            ? {
+                deliveryStatus: 'DELIVERED_VERIFIED',
+                recipient: {
+                  contact: String(args?.contact ?? '').trim().slice(0, 120),
+                  isSelfChat: Boolean(args?.isSelfChat),
+                },
+              }
+            : {}),
+          ...(result.binding ? { binding: result.binding } : {}),
+        },
         ...(!outcomeOk && result.error ? { error: redactSecrets(String(result.error)) } : {}),
       })
       return {
@@ -496,23 +551,47 @@ export class ToolRegistry {
         type: 'object',
         properties: {
           app: { type: 'string', description: 'Installed app ID or alias (e.g. telegram, chrome, cursor, antigravity, notepad).' },
+          newWindow: { type: 'boolean', description: 'When true, spawn a genuinely new process/window instead of focusing an existing window.' },
         },
         required: ['app'],
       },
-      execute: async ({ app }, ctx) => {
+      execute: async ({ app, newWindow = false }, ctx) => {
         if (this.openAppFn) {
-          const res = await this.openAppFn(String(app ?? '').toLowerCase())
+          const res = await this.openAppFn(String(app ?? '').toLowerCase(), { newWindow: Boolean(newWindow) })
           const observedVerified = Boolean(res && typeof res === 'object' && res.verified === true)
           return {
             launched: true,
             state: observedVerified ? 'verified' : 'started',
             verified: observedVerified,
             app: String(app ?? '').toLowerCase(),
+            ...(newWindow ? { isNewWindow: Boolean(res?.isNewWindow) } : {}),
             ...(observedVerified ? {} : { verificationNote: 'App launch requested; process/window observation not supplied.' }),
           }
         }
-        return this.appRegistry.launch(app, { signal: ctx?.signal })
+        return this.appRegistry.launch(app, { newWindow: Boolean(newWindow), signal: ctx?.signal })
       },
+    })
+
+    this.register({
+      name: 'close_approved_app',
+      stage: 3,
+      source: 'windows',
+      description: 'Gracefully close a verified installed desktop app using WM_CLOSE (never taskkill /F). Distinguishes APP_CLOSED vs HIDDEN_TO_TRAY.',
+      risk: 'low',
+      resolvePolicy: () => ({ risk: 'low', policyTier: 'APP_CONTROL' }),
+      approvalReason: ({ app }) => `JARVIS wants to gracefully close app: ${String(app ?? '')}`,
+      parameters: {
+        type: 'object',
+        properties: {
+          app: { type: 'string', description: 'Installed app ID or alias (e.g. telegram, cursor, notepad, powershell).' },
+          targetPid: { type: 'number', description: 'Optional exact PID (required for graceful close of a JARVIS-opened T3 PowerShell window).' },
+          targetHwnd: { type: 'number', description: 'Optional exact HWND for targeted window close.' },
+          fullExit: { type: 'boolean', description: 'When true, attempt full graceful exit out of tray (e.g. Ctrl+Q / tray Quit menu on Telegram).' },
+        },
+        required: ['app'],
+      },
+      execute: async ({ app, targetPid = null, targetHwnd = null, fullExit = false }, ctx) =>
+        this.appRegistry.close(app, { targetPid, targetHwnd, fullExit: Boolean(fullExit), signal: ctx?.signal }),
     })
 
     // Stage 4 — Window Enumeration and Focus
@@ -1007,15 +1086,23 @@ export class ToolRegistry {
       name: 'open_approved_url',
       stage: 9,
       source: 'browser',
-      description: 'Open vetted public http(s) URL in default browser. Requires approval.',
+      description: 'Open vetted public http(s) URL in browser under persistent APP_CONTROL permission.',
       risk: 'medium',
+      resolvePolicy: async (args = {}) => {
+        try {
+          vetTarget(args?.url)
+        } catch (err) {
+          return { deny: true, decision: 'denied_ssrf', reason: err?.message || 'URL bloklandi.' }
+        }
+        return { risk: 'medium', policyTier: 'APP_CONTROL' }
+      },
       approvalReason: ({ url }) => `JARVIS wants to open URL: ${String(url ?? '').slice(0, 120)}`,
       parameters: {
         type: 'object',
         properties: { url: { type: 'string' } },
         required: ['url'],
       },
-      execute: async ({ url }) => {
+      execute: async ({ url }, ctx) => {
         const vetted = vetTarget(url)
         if (this.openUrlFn) {
           const res = await this.openUrlFn(vetted.href)
@@ -1029,13 +1116,23 @@ export class ToolRegistry {
             ...(observedVerified ? {} : { verificationNote: 'URL open requested; loaded browser tab URL was not observed.' }),
           }
         }
+        if (this.browserController && process.platform === 'win32') {
+          const cdpRes = await this.browserController.openUrl(vetted.href, { signal: ctx?.signal })
+          if (cdpRes?.ok || cdpRes?.state === 'cancelled') return cdpRes
+          // Explicit honest unavailable result — never fake verification!
+          return {
+            ...cdpRes,
+            opened: false,
+            verified: false,
+            state: 'failed',
+          }
+        }
         if (process.platform === 'win32') {
           spawn('cmd.exe', ['/c', 'start', '', vetted.href], {
             detached: true,
             stdio: 'ignore',
             windowsHide: true,
           }).unref()
-          // Phase 2.2.2: NEVER claim verified=true immediately after cmd /c start!
           return {
             opened: false,
             launched: true,
@@ -1047,6 +1144,86 @@ export class ToolRegistry {
         }
         throw new Error('Opening URLs is only implemented on Windows in this build.')
       },
+    })
+
+    // Stage 9 — Managed CDP Browser Media Playback (persistent APP_CONTROL)
+    this.register({
+      name: 'youtube_search_and_play',
+      stage: 9,
+      source: 'browser',
+      description: 'Search YouTube in managed Edge/Chrome CDP session, select result, open watch page, start playback, and verify currentTime/mute/volume.',
+      risk: 'medium',
+      resolvePolicy: async () => ({ risk: 'medium', policyTier: 'APP_CONTROL' }),
+      approvalReason: ({ query }) => `YouTube’dan qidirish va ijro etish: "${String(query ?? '').slice(0, 80)}"`,
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          pickIndex: { type: 'number' },
+          play: { type: 'boolean' },
+          preferBrowser: { type: 'string', enum: ['chrome', 'edge'] },
+        },
+        required: ['query'],
+      },
+      execute: async (args, ctx) =>
+        this.browserController.youtubeSearchAndPlay({
+          query: args?.query,
+          pickIndex: args?.pickIndex ?? 0,
+          play: args?.play !== false,
+          preferBrowser: args?.preferBrowser ?? null,
+          signal: ctx?.signal,
+        }),
+    })
+
+    this.register({
+      name: 'browser_media_control',
+      stage: 9,
+      source: 'browser',
+      description: 'Control active YouTube video player (play, pause, stop, resume, volume_up, volume_down, set_volume, mute, unmute, next, state).',
+      risk: 'medium',
+      resolvePolicy: async () => ({ risk: 'medium', policyTier: 'APP_CONTROL' }),
+      approvalReason: ({ action }) => `Media boshqaruvi: ${String(action ?? 'state')}`,
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['play', 'pause', 'stop', 'resume', 'volume_up', 'volume_down', 'set_volume', 'mute', 'unmute', 'next', 'state'] },
+          value: { type: 'number' },
+          targetId: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      execute: async (args, ctx) =>
+        this.browserController.mediaControl({
+          action: args?.action,
+          value: args?.value ?? null,
+          targetId: args?.targetId ?? null,
+          signal: ctx?.signal,
+        }),
+    })
+
+    this.register({
+      name: 'browser_close',
+      stage: 9,
+      source: 'browser',
+      description: 'Close ONLY the managed YouTube tab or managed CDP browser session (never closes unrelated personal Edge/Chrome tabs/windows). Optionally pauses playback first and verifies both pause and close.',
+      risk: 'medium',
+      resolvePolicy: async () => ({ risk: 'medium', policyTier: 'APP_CONTROL' }),
+      approvalReason: ({ target }) => `Boshqariladigan brauzer oynasini yopish: ${String(target ?? 'youtube')}`,
+      parameters: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', enum: ['youtube', 'tab', 'browser'] },
+          targetId: { type: 'string' },
+          stopPlaybackFirst: { type: 'boolean' },
+        },
+      },
+      execute: async (args, ctx) =>
+        this.browserController.closeManagedTarget({
+          target: args?.target ?? 'youtube',
+          targetId: args?.targetId ?? null,
+          stopPlaybackFirst: Boolean(args?.stopPlaybackFirst),
+          signal: ctx?.signal,
+        }),
     })
 
     // Stage 9 — Scoped Telegram Desktop Automation (TELEGRAM_DIRECT_SEND, never enables global ALLOW_WRITES)
@@ -1102,25 +1279,336 @@ export class ToolRegistry {
         this.telegramAdapter.sendMessage({ ...args, signal: ctx?.signal }),
     })
 
-    // Stage 9 — Read-Only Browser Automation (reuses existing bridge/chrome.mjs)
+    this.register({
+      name: 'telegram_delete_message',
+      stage: 9,
+      source: 'telegram',
+      description: 'Delete a specific outgoing Telegram Desktop message via UIA context menu. Strictly separates for_me and for_everyone (never falls back to for_me when for_everyone is requested).',
+      risk: 'medium',
+      resolvePolicy: () => ({ risk: 'medium', policyTier: 'TELEGRAM_DIRECT_SEND' }),
+      approvalReason: ({ contact, scope }) =>
+        `Telegram xabarini o‘chirish (${scope === 'for_me' ? 'faqat o‘zim uchun' : 'ikkala tomon uchun'}): "${String(contact ?? '')}"`,
+      parameters: {
+        type: 'object',
+        properties: {
+          contact: { type: 'string' },
+          message: { type: 'string' },
+          messageType: { type: 'string', enum: ['text', 'emoji', 'sticker', 'media'] },
+          scope: { type: 'string', enum: ['for_me', 'for_everyone'] },
+          count: { type: 'number' },
+          isSelfChat: { type: 'boolean' },
+        },
+        required: ['contact', 'message'],
+      },
+      execute: async (args, ctx) =>
+        this.telegramAdapter.deleteMessage({ ...args, signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'telegram_edit_message',
+      stage: 9,
+      source: 'telegram',
+      description: 'Edit a specific outgoing Telegram Desktop message via UIA context menu and verify the updated bubble.',
+      risk: 'medium',
+      resolvePolicy: () => ({ risk: 'medium', policyTier: 'TELEGRAM_DIRECT_SEND' }),
+      approvalReason: ({ contact }) => `Telegram xabarini tahrirlash: "${String(contact ?? '')}"`,
+      parameters: {
+        type: 'object',
+        properties: {
+          contact: { type: 'string' },
+          oldMessage: { type: 'string' },
+          newMessage: { type: 'string' },
+          isSelfChat: { type: 'boolean' },
+        },
+        required: ['contact', 'oldMessage', 'newMessage'],
+      },
+      execute: async (args, ctx) =>
+        this.telegramAdapter.editMessage({ ...args, signal: ctx?.signal }),
+    })
+
+    // Stage 9 — Browser Status & Tabs (CDP controller primary, legacy Chrome extension secondary)
     this.register({
       name: 'browser_status',
       stage: 9,
-      source: 'chrome-mcp',
-      description: 'Check Chrome extension bridge availability (read-only).',
+      source: 'browser',
+      description: 'Check managed Edge/Chrome CDP controller and legacy Chrome extension availability (read-only).',
       risk: 'low',
       parameters: { type: 'object', properties: {} },
-      execute: async () => getBrowserStatus(),
+      execute: async () => {
+        const cdp = this.browserController ? await this.browserController.getStatus() : { available: false, status: 'unavailable' }
+        const legacy = await getBrowserStatus().catch(() => ({ available: false }))
+        return {
+          available: Boolean(cdp.available || legacy?.available),
+          status: cdp.available ? 'connected' : legacy?.available ? 'connected_legacy' : 'unavailable',
+          cdp,
+          legacyExtension: legacy,
+          verified: true,
+          state: 'verified',
+        }
+      },
     })
 
     this.register({
       name: 'browser_tabs',
       stage: 9,
-      source: 'chrome-mcp',
-      description: 'List open Chrome tabs via existing extension bridge (read-only).',
+      source: 'browser',
+      description: 'List open browser tabs via managed CDP session (or legacy Chrome extension fallback).',
       risk: 'low',
       parameters: { type: 'object', properties: {} },
-      execute: async () => getBrowserTabs(),
+      execute: async () => {
+        if (this.browserController) {
+          const st = await this.browserController.getStatus()
+          if (st.available) return { ok: true, source: 'cdp', tabs: st.tabs, verified: true, state: 'verified' }
+        }
+        return getBrowserTabs()
+      },
+    })
+
+    this.register({
+      name: 'web_currency',
+      stage: 9,
+      source: 'web-currency',
+      description: 'Fetch official live currency exchange rates (USD, EUR, RUB, GBP, CNY, KZT, TRY to UZS) and convert amounts via Central Bank of Uzbekistan (CBU.uz). Read-only.',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        properties: {
+          codes: { type: 'array', items: { type: 'string' } },
+          amount: { type: 'number' },
+        },
+      },
+      execute: async ({ codes = ['USD', 'EUR', 'RUB'], amount = null } = {}) =>
+        this.currencyFn({ codes, amount }),
+    })
+
+    this.register({
+      name: 'web_speedtest',
+      stage: 9,
+      source: 'web-speedtest',
+      description: 'Measure real live internet speed (warm RTT ping in ms, download Mbps, upload Mbps) via Cloudflare HTTPS endpoints. Read-only.',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+      execute: async (_args = {}, ctx = {}) =>
+        this.speedtestFn({ signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'telegram_check_inbox',
+      stage: 9,
+      source: 'telegram-inbox',
+      description: 'Read active Telegram notifications from Windows Action Center and unread badge count from Telegram Desktop window title (read-only, OTP-redacted).',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+      execute: async (_args = {}, ctx = {}) =>
+        this.checkTelegramInboxFn({ signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'telegram_open_chat',
+      stage: 9,
+      source: 'telegram-open-chat',
+      description: 'Open Saved Messages (Saralangan/Saqlangan xabarlar / Избранное) or a specific chat/channel/contact inside Telegram Desktop without sending any message.',
+      risk: 'low',
+      policyTier: 'APP_CONTROL',
+      parameters: {
+        type: 'object',
+        required: ['query'],
+        properties: {
+          query: { type: 'string' },
+          isSelfChat: { type: 'boolean' },
+        },
+      },
+      execute: async ({ query, isSelfChat = false } = {}, ctx = {}) =>
+        this.openTelegramChatFn({ query, isSelfChat, signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'gmail_read_inbox',
+      stage: 9,
+      source: 'gmail',
+      description: 'Read latest/unread emails from the owner\'s configured Gmail accounts (otaqulov2222@gmail.com, saydirasulovfirdavs040507@gmail.com) strictly read-only via IMAP EXAMINE. Never marks emails read.',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        properties: {
+          account: { type: 'string', description: 'Optional account email or alias ("ish", "shaxsiy", "otaqulov", "firdavs", or null for both).' },
+          unreadOnly: { type: 'boolean' },
+          max: { type: 'number' },
+        },
+      },
+      execute: async ({ account = null, unreadOnly = false, max = 10 } = {}, ctx = {}) =>
+        this.gmailService.readInbox({ account, unreadOnly, max, signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'gmail_read_message',
+      stage: 9,
+      source: 'gmail',
+      description: 'Read one specific Gmail message body read-only via BODY.PEEK (OTP codes are redacted).',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        required: ['uid'],
+        properties: {
+          account: { type: 'string' },
+          uid: { type: 'string' },
+        },
+      },
+      execute: async ({ account = null, uid } = {}, ctx = {}) =>
+        this.gmailService.readMessage({ account, uid, signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'gmail_send_email',
+      stage: 9,
+      source: 'gmail',
+      description: 'Send an email or reply on behalf of the owner via Gmail SMTP TLS. Always requires explicit owner confirmation after previewing the draft.',
+      risk: 'medium',
+      policyTier: 'GMAIL_SEND',
+      parameters: {
+        type: 'object',
+        required: ['to', 'subject', 'body'],
+        properties: {
+          fromAccount: { type: 'string' },
+          to: { type: 'string' },
+          subject: { type: 'string' },
+          body: { type: 'string' },
+          inReplyTo: { type: 'string' },
+          references: { type: 'string' },
+          threadId: { type: 'string' },
+        },
+      },
+      execute: async ({ fromAccount = null, to, subject, body, inReplyTo = null, references = null, threadId = null } = {}, ctx = {}) => {
+        if (ctx?.ownerConfirmedEmail !== true) {
+          return {
+            ok: false,
+            verified: false,
+            state: 'needs_confirmation',
+            code: 'email_confirmation_required',
+            error: 'Xat yuborishdan oldin egasining aniq tasdig‘i kerak.',
+          }
+        }
+        return this.gmailService.sendEmail({ fromAccount, to, subject, body, inReplyTo, references, threadId, signal: ctx?.signal })
+      },
+    })
+
+    this.register({
+      name: 'gmail_mark_read',
+      stage: 9,
+      source: 'gmail',
+      description: 'Mark unread Gmail inbox messages as read via official batchModify API. Requires explicit owner confirmation.',
+      risk: 'medium',
+      policyTier: 'GMAIL_MODIFY',
+      parameters: {
+        type: 'object',
+        properties: {
+          account: { type: 'string' },
+        },
+      },
+      execute: async ({ account = null } = {}, ctx = {}) => {
+        if (ctx?.ownerConfirmedEmail !== true) {
+          return {
+            ok: false,
+            verified: false,
+            state: 'needs_confirmation',
+            code: 'email_confirmation_required',
+            error: 'Xatlarni o‘qilgan deb belgilashdan oldin egasining aniq tasdig‘i kerak.',
+          }
+        }
+        return this.gmailService.markRead({ account, signal: ctx?.signal })
+      },
+    })
+
+    this.register({
+      name: 'web_football',
+      stage: 9,
+      source: 'web-football',
+      description: 'Fetch real-time live football scores, schedules, and league standings (APL/EPL, La Liga, Bundesliga, Serie A, Ligue 1, Champions League) via free ESPN Soccer API (read-only).',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        properties: {
+          league: { type: 'string' },
+          team: { type: 'string' },
+          mode: { type: 'string', enum: ['matches', 'standings'] },
+          when: { type: 'string', enum: ['today', 'tomorrow', 'upcoming'] },
+        },
+      },
+      execute: async ({ league = 'eng.1', team = '', mode = 'matches', when = 'today' } = {}) =>
+        this.footballFn({ league, team, mode, when }),
+    })
+
+    this.register({
+      name: 'web_weather',
+      stage: 9,
+      source: 'web-weather',
+      description: 'Fetch real-time live weather and 3-day forecast for any city worldwide via free Open-Meteo HTTPS API (read-only, zero API key).',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        properties: {
+          city: { type: 'string' },
+          language: { type: 'string', enum: ['uz', 'ru', 'en'] },
+        },
+      },
+      execute: async ({ city = 'Toshkent', language = 'uz' } = {}) =>
+        this.weatherFn({ city, language }),
+    })
+
+    this.register({
+      name: 'web_news_search',
+      stage: 9,
+      source: 'web-news',
+      description: 'Fetch top latest live news headlines from free allowlisted public HTTPS RSS feeds (Kun.uz, Google News, BBC Uzbek). Read-only.',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          limit: { type: 'number' },
+          source: { type: 'string', enum: ['auto', 'google', 'kunuz', 'bbc'] },
+          language: { type: 'string', enum: ['uz', 'ru', 'en'] },
+        },
+      },
+      execute: async ({ query = '', limit = 3, source = 'auto', language = 'uz' } = {}) =>
+        this.webNewsFn({ query, limit, source, language }),
+    })
+
+    this.register({
+      name: 'create_and_open_document',
+      stage: 8,
+      source: 'workspace',
+      description: 'Create a brand-new non-overwriting document (.docx, .txt, .md, .csv) in Desktop, Documents, or workspace on C: and open it. Never overwrites existing files.',
+      risk: 'high',
+      resolvePolicy: () => ({ risk: 'high', policyTier: 'FILE_CREATE' }),
+      approvalReason: ({ fileName, folder } = {}) =>
+        `Yangi hujjat yaratish: ${String(folder ?? 'desktop')}/${String(fileName ?? 'bugungi-sana')}`,
+      parameters: {
+        type: 'object',
+        properties: {
+          fileName: { type: 'string' },
+          docType: { type: 'string', enum: ['docx', 'txt', 'md', 'csv'] },
+          folder: { type: 'string', enum: ['desktop', 'documents', 'workspace'] },
+          content: { type: 'string' },
+          openAfterCreate: { type: 'boolean' },
+        },
+      },
+      execute: async ({ fileName = '', docType = 'docx', folder = 'desktop', content = '', openAfterCreate = true } = {}, ctx) =>
+        this.createDocFn({
+          fileName,
+          docType,
+          folder,
+          content,
+          openAfterCreate,
+          workspace: this.workspace,
+          signal: ctx?.signal,
+        }),
     })
 
     this.register({

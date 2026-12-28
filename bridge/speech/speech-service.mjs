@@ -44,6 +44,7 @@ import {
   validateWavBuffer,
 } from './wav-validator.mjs'
 import { validateTranscriptQuality } from './transcript-validator.mjs'
+import { toSpokenUzbek } from '../language/uzbek-tts-lexicon.mjs'
 
 export const GROQ_TRANSCRIPTION_URL = 'https://api.groq.com/openai/v1/audio/transcriptions'
 
@@ -722,8 +723,12 @@ export class SpeechService {
   }
 
   async synthesizeSpeech({ text, voice = null, role = 'assistant_formal', manner = 'neutral', pace = null, signal = null }) {
-    const clean = String(text ?? '').trim()
-    if (!clean) throw new Error('Empty text for TTS.')
+    const clean = toSpokenUzbek(String(text ?? '').trim())
+    if (!clean) {
+      const err = new Error('No speakable text left after TTS sanitization.')
+      err.code = 'empty_spoken_text'
+      throw err
+    }
     const chosenVoice = voice === 'f1' || voice === 'm1' ? voice : this.cfg.tts.preferredVoice
     const cacheKey = `${chosenVoice}:${role}:${manner}:${pace ?? ''}:${clean}`
     const cached = this.ttsCache.get(cacheKey)

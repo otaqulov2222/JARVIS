@@ -58,6 +58,21 @@ test('Phase 2.2.11: resolveLanguageTurn mirrors Russian, English, Uzbek in auto 
   })
   assert.equal(uz.outputLanguage, 'uz-Latn')
   assert.equal(uz.detection.mixed, true)
+
+  // Live screenshot regressions: even when preferredLanguage defaults to 'uz-Latn',
+  // pure English and pure Russian turns MUST auto-respond in matching EN/RU!
+  const hiEn = resolveLanguageTurn({ userText: 'hi Jarvis', preferredLanguage: 'uz-Latn' })
+  assert.equal(hiEn.outputLanguage, 'en')
+  assert.equal(hiEn.intent, 'greeting')
+  const whatEn = resolveLanguageTurn({ userText: 'what are doing', preferredLanguage: 'uz-Latn' })
+  assert.equal(whatEn.outputLanguage, 'en')
+  const speakEn = resolveLanguageTurn({ userText: 'speak', preferredLanguage: 'uz-Latn' })
+  assert.equal(speakEn.outputLanguage, 'en')
+  const ruDef = resolveLanguageTurn({ userText: 'Привет, как дела?', preferredLanguage: 'uz-Latn' })
+  assert.equal(ruDef.outputLanguage, 'ru')
+  // Mixed Uzbek + English tech stays Uzbek!
+  const uzMixed = resolveLanguageTurn({ userText: "Chrome'ni och", preferredLanguage: 'uz-Latn' })
+  assert.equal(uzMixed.outputLanguage, 'uz-Latn')
 })
 
 test('Phase 2.2.11: cancelled requests NEVER poison provider health or trip circuit breakers', async () => {

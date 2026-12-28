@@ -41,6 +41,8 @@ type Frame = {
   turnCount?: number
   taskId?: string | null
   taskState?: string
+  mediaState?: string
+  spokenText?: string
   verified?: boolean
   error?: string
   brain?: BrainHealth
@@ -441,7 +443,7 @@ let pending: { finish: (fallback?: string) => void } | null = null
 export async function ask(
   prompt: string,
   handlers: AskHandlers,
-): Promise<{ text: string; tools: string[]; taskState?: string; verified?: boolean; error?: string }> {
+): Promise<{ text: string; spokenText?: string; tools: string[]; taskState?: string; mediaState?: string; verified?: boolean; error?: string }> {
   /**
    * A new question supersedes the one in flight.
    *
@@ -508,7 +510,7 @@ export async function ask(
 
     const finish = (
       fallback = '',
-      meta: { taskState?: string; verified?: boolean; error?: string } = {},
+      meta: { taskState?: string; mediaState?: string; spokenText?: string; verified?: boolean; error?: string } = {},
     ) => {
       if (done) return
       cleanup()
@@ -516,8 +518,10 @@ export async function ask(
       // didn't emit deltas.
       resolve({
         text: (text || fallback).trim(),
+        ...(meta.spokenText !== undefined ? { spokenText: meta.spokenText } : {}),
         tools,
         ...(meta.taskState ? { taskState: meta.taskState } : {}),
+        ...(meta.mediaState ? { mediaState: meta.mediaState } : {}),
         ...(typeof meta.verified === 'boolean' ? { verified: meta.verified } : {}),
         ...(meta.error ? { error: meta.error } : {}),
       })
@@ -584,6 +588,8 @@ export async function ask(
             }
             finish(msg.text ?? '', {
               taskState: msg.taskState,
+              mediaState: msg.mediaState,
+              spokenText: msg.spokenText,
               verified: msg.verified,
               error: msg.error,
             })

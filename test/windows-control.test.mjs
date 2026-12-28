@@ -103,9 +103,10 @@ test('ToolRegistry enforces read-only policy, no shell/delete tools, approvals, 
       auditLogger: audit,
     })
 
-    // No shell or delete tools exposed
+    // No shell, bash, exec, cmd, remove, or file-delete tools exposed (only explicitly scoped telegram_delete_message)
     const names = registry.getPublicList().map((t) => t.name)
-    assert.equal(names.some((n) => /shell|bash|exec|cmd|delete|remove/i.test(n)), false)
+    const forbidden = names.filter((n) => n !== 'telegram_delete_message')
+    assert.equal(forbidden.some((n) => /shell|bash|exec|cmd|delete|remove/i.test(n)), false)
 
     // High-risk actions hard-blocked in read-only mode
     for (const highTool of ['win_mouse_action', 'win_keyboard_action', 'workspace_write_file']) {
@@ -131,11 +132,11 @@ test('ToolRegistry enforces read-only policy, no shell/delete tools, approvals, 
     assert.equal(denied.ok, false)
     assert.equal(denied.decision, 'denied')
 
-    // Medium-risk SSRF blocked even after approval
-    const urlPromise = registry.execute('open_approved_url', { url: 'http://127.0.0.1:8787/health' })
-    approval.decide(pending[1].id, true)
-    const ssrfRes = await urlPromise
+    // SSRF loopback URL is blocked immediately by policy (before any approval prompt)
+    const ssrfRes = await registry.execute('open_approved_url', { url: 'http://127.0.0.1:8787/health' })
     assert.equal(ssrfRes.ok, false)
+    assert.equal(ssrfRes.decision, 'denied_ssrf')
+    assert.equal(pending.length, 1)
     assert.match(ssrfRes.error, /blocked host/i)
 
     // Workspace read allowed, traversal and .env blocked

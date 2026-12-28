@@ -30,7 +30,7 @@ export async function ask(
   prompt: string,
   history: Msg[],
   handlers: AskHandlers,
-): Promise<{ text: string; tools: string[] }> {
+): Promise<{ text: string; spokenText?: string; tools: string[]; taskState?: string; mediaState?: string; verified?: boolean; error?: string }> {
   return usingBridge
     ? bridge.ask(prompt, handlers)
     : direct.ask([...history, { role: 'user', content: prompt }], handlers)

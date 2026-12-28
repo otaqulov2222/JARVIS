@@ -151,6 +151,18 @@ export function normalizeHttpError({
     })
   }
 
+  if (status === 413 || lower.includes('request too large') || lower.includes('payload too large')) {
+    return new ProviderError({
+      code: ERROR_CODES.RATE_LIMITED,
+      message: `${provider}: request payload exceeded free-tier token limit (HTTP ${status}).`,
+      provider,
+      model,
+      status,
+      retryable: false,
+      failoverAllowed: true,
+    })
+  }
+
   if (status === 402 || lower.includes('insufficient credits') || lower.includes('billing')) {
     return new ProviderError({
       code: ERROR_CODES.BILLING_ERROR,

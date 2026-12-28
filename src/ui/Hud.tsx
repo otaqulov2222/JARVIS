@@ -2,6 +2,8 @@ import { useEffect } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { useStore, accentFor } from '../store'
 import { uiStrings } from '../lib/i18n'
+import { humanizeActionLabel } from '../lib/action-labels'
+import { ErrorBoundary } from './shared/ErrorBoundary'
 import { Suggestions } from './Suggestions'
 import { BladeSweep, Blades } from './Blades'
 import { Effects } from './Effects'
@@ -176,22 +178,26 @@ export function Hud({
               <span className="spinner" />
               {t.toolKicker}
             </span>
-            <span className="tool-name">{activeTool.replace(/[_-]/g, ' ')}</span>
+            <span className="tool-name">{humanizeActionLabel(activeTool, language)}</span>
           </motion.div>
         )}
       </AnimatePresence>
 
       {/* Stage 3 Left Conversation Panel — zero overlap with central orb */}
       {ui.chrome.transcript && phase !== 'offline' && phase !== 'boot' && (
-        <ConversationPanel />
+        <ErrorBoundary label="conversation">
+          <ConversationPanel />
+        </ErrorBoundary>
       )}
 
       {/* Stage 4 Right System Intelligence Panel + Activity Feed — zero overlap with central orb */}
       {phase !== 'offline' && phase !== 'boot' && (
-        <SystemIntelligencePanel
-          voiceSession={voiceSession}
-          bridgeHttpUrl={BRIDGE_HTTP_URL}
-        />
+        <ErrorBoundary label="system-intelligence">
+          <SystemIntelligencePanel
+            voiceSession={voiceSession}
+            bridgeHttpUrl={BRIDGE_HTTP_URL}
+          />
+        </ErrorBoundary>
       )}
 
       <AnimatePresence>

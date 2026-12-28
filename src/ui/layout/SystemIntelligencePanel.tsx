@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from '../../store'
 import { uiStrings } from '../../lib/i18n'
+import { humanizeActionLabel } from '../../lib/action-labels'
 import { fetchSystemTelemetry, type SystemTelemetry } from '../../lib/telemetry'
 import type { VoiceSessionSnapshot } from '../../lib/voice-session-controller'
 import { TaskStateBadge } from '../shared/TaskStateBadge'
@@ -589,7 +590,7 @@ export function SystemIntelligencePanel({
                 <div className="sip-tasks">
                   {activeTool && (
                     <div className="sip-task-row">
-                      <span className="sip-mono sip-ellipsis">{activeTool}</span>
+                      <span className="sip-mono sip-ellipsis">{humanizeActionLabel(activeTool, language)}</span>
                       <TaskStateBadge state="running" />
                     </div>
                   )}

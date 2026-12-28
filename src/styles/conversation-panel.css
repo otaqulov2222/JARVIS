@@ -314,7 +314,13 @@
   padding-left: 18px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 8px;
+}
+.cmd-md-li-sub {
+  margin-top: 3px;
+  font-size: 0.92em;
+  opacity: 0.86;
+  line-height: 1.42;
 }
 .cmd-md-quote {
   margin: 0;

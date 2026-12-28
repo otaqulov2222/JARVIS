@@ -10,6 +10,7 @@ import * as kokoro from './kokoro'
 import { caps } from './capabilities'
 import { useStore } from '../store'
 import { speechTagForLanguage } from './i18n'
+import { verbalizeUzbekNumbers } from './uzbek-numbers'
 
 /**
  * Speech output.
@@ -217,7 +218,7 @@ const SENTENCE_END = /([.!?]["'')\]”’]?\s)|(\n\n)/
 /** Full stops that are not sentence ends. Cutting on these puts an audible
  *  gap inside "Mr. Stark" and reads as a stutter. */
 const ABBREVIATION =
-  /(?:^|\s)(mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|e\.g|i\.e|approx|inc|ltd|co|no|vol|fig|dept|est|min|max|hr|hrs|a\.m|p\.m|u\.s|u\.k|no)\.$/i
+  /(?:^|\s)(mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|e\.g|i\.e|approx|inc|ltd|co|no|vol|fig|dept|est|min|max|hr|hrs|a\.m|p\.m|u\.s|u\.k|no|\d{1,2})\.$/i
 
 /**
  * Nobody punctuates forever, but a model occasionally writes a long clause
@@ -254,6 +255,7 @@ function score(v: SpeechSynthesisVoice): number {
   else if (/\b(reed|rocko|eddy)\b/.test(n)) s += 40
 
   // Higher-quality variants of whatever matched above.
+  if (n.includes('george') || n.includes('ryan') || n.includes('david') || n.includes('mark')) s += 55
   if (n.includes('premium')) s += 30
   else if (n.includes('enhanced')) s += 20
 
@@ -284,6 +286,24 @@ function activeLangTag(): string {
   }
 }
 
+const UZ_UTTERANCE_RE = /(?:[oOgG]['‘’ʻʼ`]|\b(?:boshliq|yaxshi|yaxshiman|rahmat|arzimaydi|uchun|bilan|emas|kerak|salom|bugun|ertaga|kecha|qanday|nima|qaysi|haqida|yoki|yo'q|menga|sizga|xatlar?|pochta|so'm|daraja|xotira|holati|tayyor|tekshir\w*|tasdiq\w*|yubor\w*|ochil\w*|yopil\w*|o'chiril\w*|o'qil\w*|eshitaman|yordam|qila\s+olaman)\b)/i
+const EN_UTTERANCE_RE = /\b(?:the|is|are|am|i'm|you|your|my|we|hello|hi|hey|boss|sir|listening|how|what|why|where|when|who|can|could|would|will|should|ready|help|assist|monitoring|system|task|tasks|please|thank|thanks|welcome|good|morning|night|sorry|have|has|not|with|from|for|and|or|this|that|here|there|done|failed|error|speak|talking|tell|yes|no|doing|check|email|weather|time|today|tomorrow|playing|paused|muted|closed|opened|sent|deleted|created|working|running)\b/i
+
+/** Detect the actual spoken language of an utterance so English/Russian responses use native voices instead of Uzbek TTS! */
+export function detectUtteranceLang(text: string): 'uz' | 'en' | 'ru' {
+  const s = String(text ?? '').trim()
+  if (!s) return activeLangTag().startsWith('en') ? 'en' : activeLangTag().startsWith('ru') ? 'ru' : 'uz'
+  const cyr = (s.match(/[А-Яа-яЁёЎўҚқҒғҲҳ]/g) ?? []).length
+  const lat = (s.match(/[A-Za-z]/g) ?? []).length
+  if (cyr > 0 && cyr >= lat && !/[ўқғҳЎҚҒҲ]/.test(s)) return 'ru'
+  if (UZ_UTTERANCE_RE.test(s)) return 'uz'
+  const enHits = s.toLowerCase().match(new RegExp(EN_UTTERANCE_RE.source, 'gi')) ?? []
+  if (enHits.length >= 2 || (enHits.length === 1 && s.split(/\s+/).length <= 3)) return 'en'
+  if (activeLangTag().startsWith('en')) return 'en'
+  if (activeLangTag().startsWith('ru')) return 'ru'
+  return 'uz'
+}
+
 export function hasInstalledUzbekVoice(): boolean {
   if (typeof speechSynthesis === 'undefined') return false
   return speechSynthesis.getVoices().some((v) => /^uz/i.test(v.lang))
@@ -311,29 +331,37 @@ export function candidateVoices(): SpeechSynthesisVoice[] {
 
 let cachedVoice: SpeechSynthesisVoice | null | undefined
 
-function pickVoice(): SpeechSynthesisVoice | null {
+function pickVoice(targetLang?: 'uz' | 'en' | 'ru'): SpeechSynthesisVoice | null {
   const all = speechSynthesis.getVoices()
   if (!all.length) return null // not loaded yet — try again next utterance
-  const wantUz = activeLangTag().startsWith('uz')
+  const want = targetLang ?? (activeLangTag().startsWith('en') ? 'en' : activeLangTag().startsWith('ru') ? 'ru' : 'uz')
   const uzVoices = all.filter((v) => /^uz/i.test(v.lang))
   diag.uzbekVoiceAvailable = uzVoices.length > 0
   diag.voiceNote = uzVoices.length > 0 ? `${uzVoices.length} Uzbek voice(s) installed` : 'No Uzbek browser voice installed'
 
-  if (wantUz) {
+  if (want === 'uz') {
     // Only pick a genuinely Uzbek voice; never silently mislabel English as Uzbek.
     return uzVoices[0] ?? null
   }
-  if (cachedVoice !== undefined) return cachedVoice
+  if (want === 'ru') {
+    const ruVoices = all.filter((v) => /^ru/i.test(v.lang))
+    const bestRu = ruVoices.find((v) => /pavel|dmitry|google/i.test(v.name)) ?? ruVoices[0] ?? null
+    return bestRu
+  }
+  if (cachedVoice !== undefined && /^en/i.test(cachedVoice?.lang ?? '')) return cachedVoice
 
   // Honour an explicit choice made with the voice picker.
   const saved = localStorage.getItem(VOICE_PREF_KEY)
   if (saved) {
-    const hit = all.find((v) => v.name === saved)
+    const hit = all.find((v) => v.name === saved && /^en/i.test(v.lang))
     if (hit) return (cachedVoice = hit)
-    localStorage.removeItem(VOICE_PREF_KEY)
   }
 
-  cachedVoice = candidateVoices()[0] ?? all.find((v) => /^en/i.test(v.lang)) ?? null
+  const enRanked = all
+    .filter((v) => /^en/i.test(v.lang))
+    .map((v) => ({ v, s: score(v) }))
+    .sort((a, b) => b.s - a.s)
+  cachedVoice = enRanked[0]?.v ?? null
   return cachedVoice
 }
 
@@ -405,30 +433,64 @@ function outputContext(): AudioContext | null {
  * vocative "sir" is always set off by a comma buys the small beat before it
  * that does most of the characterisation.
  */
+const INTERNAL_TTS_TOKENS_RE =
+  /\b(?:PLAYBACK_VERIFIED|PLAYING_VERIFIED|VIDEO_PLAYING|BROWSER_AUDIO_ENABLED|AUDIO_SESSION_ACTIVE|AUDIO_SESSION_VOLUME|AUDIO_SIGNAL_DETECTED|AUDIO_OUTPUT_UNVERIFIED|AUDIO_OUTPUT_VERIFIED|PAUSED_VERIFIED|MUTED_VERIFIED|UNMUTED_VERIFIED|VOLUME_VERIFIED|STOPPING_PLAYBACK|PLAYBACK_STOPPED|CLOSING_TAB|TAB_CLOSED|BROWSER_CLOSED|PARTIAL_SUCCESS|NO_ACTIVE_MEDIA_TARGET|PLAY_BLOCKED|PLAYER_OPENED|PLAYER_READY|PLAYER_WAITING|DELIVERED_VERIFIED|WINDOW_READY|PROCESS_RUNNING|NEEDS_CLARIFICATION|NEEDS_PERMISSION|BROWSER_AUDIO_SESSION_NOT_FOUND|volume_readback_mismatch|browser_disconnected)\b/gi
+
+const INTERNAL_TTS_TOOL_RE =
+  /\b(?:browser_media_control|browser_close|browser_status|browser_tabs|browser_read_page|browser\s+media\s+control|youtube_search_and_play|youtube_stop_playback|open_approved_app|open_approved_url|telegram_send_message|telegram_prepare_message|system_info|app_state|read_clipboard|win_[a-z_]+|workspace_[a-z_]+)\b/gi
+
 function shape(text: string): string {
-  return (
-    text
-      // Models leak markdown even when told not to, and a synthesiser will
-      // happily read "https colon slash slash" out loud. Strip the syntax and
-      // keep the words.
-      .replace(/^\s*Sources?:.*$/gim, '')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1') // [label](url) -> label
-      // Stop before trailing punctuation, so "See https://x.com." keeps the
-      // full stop that ends the sentence rather than having it eaten.
-      .replace(/https?:\/\/[^\s]*[^\s.,;:!?)\]]/g, '')
-      .replace(/[*_`#>]+/g, '')
-      .replace(/^\s*[-•]\s+/gm, '')
-      // The vocative wants its comma — that small beat before "sir" does most
-      // of the characterisation. Anchored to a following pause or end of line
-      // so the honorific is left alone: "Sir Isaac Newton" is not a vocative.
+  const raw = String(text ?? '').trim()
+  if (!raw) return ''
+  // Never read pure JSON objects/arrays or raw <tool_call> XML aloud.
+  if (/^\s*[\[{][\s\S]*[\]}]\s*$/.test(raw)) return ''
+  if (/<\s*\/?\s*tool_call\b|<\s*function\s*=|<\s*parameter\s*=/i.test(raw)) return ''
+
+  let s = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^\s*at\s+\S+.*$/gm, ' ')
+    .replace(/^\s*Sources?:.*$/gim, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/[^\s]*[^\s.,;:!?)\]]/g, '')
+    .replace(/[A-Za-z]:\\[^\s,;)]+/g, ' ')
+    .replace(/\b(?:PID|HWND)\s*[:=]?\s*\d+/gi, ' ')
+    .replace(/\([+\-]?\d+(?:\.\d+)?s\)/g, ' ')
+    // Strip internal status/tool tokens BEFORE removing underscores!
+    .replace(/\([^)]*(?:VERIFIED|WINDOW_READY|TAB_CLOSED|BROWSER_CLOSED|PARTIAL_SUCCESS|PLAY_BLOCKED|PLAYER_OPENED|PLAYER_READY|NO_ACTIVE_MEDIA_TARGET|browser_media_control|browser_close|chiqish:|brauzer sessiyasi:|code\s+\d+|PID|HWND)[^)]*\)/gi, ' ')
+    .replace(INTERNAL_TTS_TOKENS_RE, ' ')
+    .replace(INTERNAL_TTS_TOOL_RE, ' ')
+    .replace(/[*_`#>]+/g, ' ')
+    .replace(/^\s*[-•]\s+/gm, '')
+    .replace(/\(\s*[,;:\s]*\)/g, ' ')
+    // Normalize Uzbek apostrophes for consistent Gapiring Edge v2 pronunciation.
+    .replace(/[‘’ʻʼ`ʹ]/g, "'")
+
+  const isUz = detectUtteranceLang(s) === 'uz'
+  if (isUz) {
+    s = s
+      .replace(/\bJ\.A\.R\.V\.I\.S\.?\b/gi, 'Jarvis')
+      .replace(/\bJARVIS(?=(?:man|ning|ga|ni|da|dan)?\b)/gi, 'Jarvis')
+      .replace(/\bYouTube\b/gi, 'Yutub')
+      .replace(/\bVaksinaMed\b/gi, 'Vaksina Med')
+    s = verbalizeUzbekNumbers(s)
+  } else {
+    s = s
+      .replace(/\bJ\.A\.R\.V\.I\.S\.?\b/gi, 'Jarvis')
       .replace(/([^,\s])\s+(sir)(\s*[.,!?;:]|\s*$)/gi, '$1, $2$3')
-      .replace(/\s+/g, ' ')
-      .trim()
-  )
+  }
+
+  s = s
+    .replace(/\s+([.,!?;:])/g, '$1')
+    .replace(/[,:;]\s*([.!?])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  return /[a-zA-Z0-9\u0400-\u04FF]/.test(s) ? s : ''
 }
 
 type Item = {
   text: string
+  lang: 'uz' | 'en' | 'ru'
   kind?: 'filler' | 'response'
   /** Generation starts one sentence ahead, not all at once. */
   audio?: Promise<string | null> | null
@@ -451,7 +513,7 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
   let pumping = false
 
   let currentAudio: HTMLAudioElement | null = null
-  let currentFetchAbort: AbortController | null = null
+  const inFlightAborts = new Set<AbortController>()
   let nativeInFlight = false
   let drained: Array<() => void> = []
 
@@ -476,10 +538,10 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
         /* noop */
       }
     }
-    if (currentFetchAbort) {
-      currentFetchAbort.abort()
-      currentFetchAbort = null
+    for (const ac of inFlightAborts) {
+      try { ac.abort() } catch { /* noop */ }
     }
+    inFlightAborts.clear()
     if (currentAudio) {
       try {
         currentAudio.onplaying = null
@@ -511,6 +573,7 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
     if (isStale()) return
     const text = shape(sentence)
     if (!text) return
+    const lang = detectUtteranceLang(text)
 
     // Never let a tool filler overlap with or delay the real final answer.
     if (kind === 'response') {
@@ -519,7 +582,7 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
       }
     }
 
-    const item: Item = { text, kind }
+    const item: Item = { text, lang, kind }
     if (priority) {
       queue.unshift(item)
     } else {
@@ -529,20 +592,35 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
   }
 
   /** null means "no audio pipeline, use the system voice directly". */
-  function synthesise(text: string): Promise<string | null> | null {
-    // Prefer the ElevenLabs voice whenever the bridge reports it is available —
-    // for a demo the timbre is worth the round trip, and this is what makes the
-    // premium path automatic with no flag to set. It falls back to the browser
-    // voice on any failure, so a student without a key still hears him speak.
-    // `nativeBroken` latches on once the system voice has proved unusable.
+  function synthesise(text: string, lang: 'uz' | 'en' | 'ru'): Promise<string | null> | null {
+    // CRITICAL: Never route English or Russian sentences into Uzbek Gapiring Edge v2!
+    // Use native browser EN/RU voice (or Kokoro for EN) so multilingual speech sounds natural.
+    if (lang === 'en' || lang === 'ru') {
+      if (lang === 'en' && TTS_ENGINE === 'kokoro' && !kokoro.isUnavailable()) {
+        diag.engine = 'kokoro'
+        return kokoro.speak(text).catch(() => null)
+      }
+      if (USE_ELEVENLABS) {
+        diag.engine = 'elevenlabs'
+        const ac = new AbortController()
+        inFlightAborts.add(ac)
+        return fetchCloudAudio(text, { signal: ac.signal })
+          .catch(() => null)
+          .finally(() => {
+            inFlightAborts.delete(ac)
+          })
+      }
+      diag.engine = 'system'
+      return null
+    }
     if (USE_ELEVENLABS || caps().tts || nativeBroken) {
       diag.engine = caps().tts && !USE_ELEVENLABS ? 'gapiring-edge-v2' : 'elevenlabs'
       const ac = new AbortController()
-      currentFetchAbort = ac
+      inFlightAborts.add(ac)
       return fetchCloudAudio(text, { signal: ac.signal })
         .catch(() => null)
         .finally(() => {
-          if (currentFetchAbort === ac) currentFetchAbort = null
+          inFlightAborts.delete(ac)
         })
     }
     if (TTS_ENGINE === 'kokoro' && !kokoro.isUnavailable()) {
@@ -555,7 +633,7 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
 
   /** Start generating an item's audio if it hasn't begun. */
   const prime = (item: Item | undefined) => {
-    if (item && item.audio === undefined) item.audio = synthesise(item.text)
+    if (item && item.audio === undefined) item.audio = synthesise(item.text, item.lang)
   }
 
   async function pump(): Promise<void> {
@@ -593,7 +671,7 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
         return
       }
 
-      const isUzbek = activeLangTag().startsWith('uz')
+      const isUzbek = item.lang === 'uz'
       if (isUzbek && !diag.uzbekVoiceAvailable) {
         const msg = "Mahalliy o'zbekcha TTS ishlamadi. Inglizcha brauzer ovoziga o'tilmadi."
         diag.failures++
@@ -601,7 +679,7 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
         console.warn('[jarvis]', msg)
         return
       }
-      const spoke = await speakNative(item.text)
+      const spoke = await speakNative(item.text, item.lang)
       if (spoke || cancelled) return
 
       // The OS voice produced no sound. That is not recoverable by retrying it,
@@ -625,7 +703,7 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
     }
   }
 
-  const speakNative = (text: string) =>
+  const speakNative = (text: string, targetLang?: 'uz' | 'en' | 'ru') =>
     new Promise<boolean>((resolve) => {
       // Chrome's speechSynthesis wedges after cancel().
       //
@@ -641,8 +719,8 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
       speechSynthesis.resume()
 
       const u = new SpeechSynthesisUtterance(text)
-      const voice = pickVoice()
-      const langTag = activeLangTag()
+      const voice = pickVoice(targetLang)
+      const langTag = targetLang === 'en' ? 'en-GB' : targetLang === 'ru' ? 'ru-RU' : activeLangTag()
       if (voice) u.voice = voice
       u.lang = voice?.lang ?? langTag
       // Deliberate, and deliberately invariant — the character's pace does not
@@ -920,7 +998,8 @@ async function fetchCloudAudio(text: string, opts: CloudTtsOpts = {}): Promise<s
     }
   }
 
-  if (env.elevenKey) {
+  // Strictly FREE_ONLY unless ElevenLabs is explicitly enabled by configuration.
+  if (USE_ELEVENLABS && env.elevenKey) {
     try {
       const res = await fetch(
         `https://api.elevenlabs.io/v1/text-to-speech/${env.elevenVoiceId}/stream` +

@@ -46,6 +46,7 @@ import { voiceSession, type VoiceSessionSnapshot } from './lib/voice-session-con
 import { probeCapabilities, healthSnapshot } from './lib/capabilities'
 import { env } from './config'
 import { uiStrings } from './lib/i18n'
+import { humanizeActionLabel } from './lib/action-labels'
 
 /**
  * The conversation.
@@ -179,12 +180,36 @@ export default function App() {
 
     let started = false
     let filled = false
+    let streamedToTts = false
+    let pendingDelta = ''
+    let deltaRaf = 0
+    let fillerTimer: ReturnType<typeof setTimeout> | null = null
+    const flushPendingDelta = () => {
+      if (deltaRaf) {
+        cancelAnimationFrame(deltaRaf)
+        deltaRaf = 0
+      }
+      if (pendingDelta) {
+        const chunk = pendingDelta
+        pendingDelta = ''
+        store.getState().appendToLastTurn(chunk)
+      }
+    }
+    const clearFillerTimer = () => {
+      if (fillerTimer) {
+        clearTimeout(fillerTimer)
+        fillerTimer = null
+      }
+    }
     const turnTools: string[] = []
+    let ttsBuf = ''
+    const UNSAFE_STREAM_TTS_RE = /<\s*\/?\s*tool_call\b|<\s*function\s*=|\{\s*"|(?:PLAYBACK_VERIFIED|PAUSED_VERIFIED|MUTED_VERIFIED|UNMUTED_VERIFIED|VOLUME_VERIFIED|AUDIO_OUTPUT_|browser_media_control|browser_close|telegram_send_message|youtube_search_and_play|PID\s+\d+|HWND\s+\d+)/i
 
     try {
       const askResult = await ask(said, history.current, {
         onText: (delta) => {
           if (stale()) return
+          clearFillerTimer()
           if (!started) {
             started = true
             store.getState().setPhase('speaking')
@@ -206,16 +231,37 @@ export default function App() {
               tools: [...turnTools],
             })
           }
-          store.getState().appendToLastTurn(delta)
-          spk.push(delta)
+          // Batch token deltas per animation frame to prevent React update-depth storms on long streams.
+          pendingDelta += delta
+          if (!deltaRaf) {
+            deltaRaf = requestAnimationFrame(() => {
+              deltaRaf = 0
+              if (stale() || !pendingDelta) return
+              const chunk = pendingDelta
+              pendingDelta = ''
+              store.getState().appendToLastTurn(chunk)
+            })
+          }
+          // Stream safe conversational sentences immediately for low TTFA; keep tool turns on sanitized spokenText!
+          if (!usingBridge) {
+            spk.push(delta)
+          } else if (turnTools.length === 0) {
+            ttsBuf += delta
+            const endMatch = /([.!?]["'')\]”’]?\s|\n\n)/.exec(ttsBuf)
+            if (endMatch) {
+              const cut = endMatch.index + endMatch[0].length
+              const sentence = ttsBuf.slice(0, cut).trim()
+              ttsBuf = ttsBuf.slice(cut)
+              if (sentence && !UNSAFE_STREAM_TTS_RE.test(sentence)) {
+                streamedToTts = true
+                spk.push(`${sentence} `)
+              }
+            }
+          }
         },
         onTool: (name) => {
           if (stale()) return
           if (!turnTools.includes(name)) turnTools.push(name)
-          // Only claim the tooling phase while he has nothing to say yet.
-          // Setting it unconditionally pinned the machine in 'tooling' for the
-          // rest of any answer that called a tool after it started talking,
-          // which also broke the reactor's lip-sync for the remainder.
           if (!started) store.getState().setPhase('tooling')
           store.getState().setActiveTool(name)
           store.getState().pushNotification({
@@ -224,33 +270,53 @@ export default function App() {
             source: 'task',
             severity: 'info',
             title: uiStrings(store.getState().language).intel.sections.tasks,
-            message: name,
+            message: humanizeActionLabel(name, store.getState().language),
             read: false,
           })
           sfx.play('tool')
           music.working(true)
-          // Say something the moment work starts — a tool can take ten seconds
-          // and silence that long reads as a crash. Once per turn only; a
-          // chain of five tools shouldn't produce five apologies.
-          if (!filled && !started) {
-            filled = true
-            spk.say(forTool(name))
+          // Delay filler slightly so fast commands (pause/mute/volume) don't emit two overlapping voices!
+          if (!filled && !started && !fillerTimer) {
+            fillerTimer = setTimeout(() => {
+              fillerTimer = null
+              if (!stale() && !started && !filled) {
+                filled = true
+                spk.say(forTool(name))
+              }
+            }, 750)
           }
         },
       })
 
+      clearFillerTimer()
+      flushPendingDelta()
       const { text } = askResult
+      const spokenText = usingBridge ? String(askResult.spokenText ?? '').trim() : ''
+      if (usingBridge && !stale()) {
+        if (turnTools.length === 0 && streamedToTts) {
+          const tail = ttsBuf.trim()
+          if (tail && !UNSAFE_STREAM_TTS_RE.test(tail)) spk.push(tail)
+        } else if (spokenText) {
+          spk.push(spokenText)
+        }
+      }
       const rawTaskState = String((askResult as { taskState?: string }).taskState ?? '').toUpperCase()
       const isFailed = rawTaskState === 'FAILED'
       const isCancelled = rawTaskState === 'CANCELLED'
-      const isVerified = Boolean((askResult as { verified?: boolean }).verified) && !isFailed && !isCancelled
+      const isClarification = rawTaskState === 'NEEDS_CLARIFICATION' || rawTaskState === 'PENDING'
+      const isRunning = rawTaskState === 'RUNNING'
+      const isVerified = Boolean((askResult as { verified?: boolean }).verified) && !isFailed && !isCancelled && !isClarification
       const finalUiStatus = isFailed
         ? 'failed'
         : isCancelled
           ? 'cancelled'
-          : isVerified
-            ? 'verified'
-            : 'completed'
+          : isClarification
+            ? 'requested'
+            : isRunning
+              ? 'running'
+              : isVerified
+                ? 'verified'
+                : 'completed'
       const finalUiError = isFailed
         ? String((askResult as { error?: string }).error ?? text ?? '')
         : undefined
@@ -313,6 +379,12 @@ export default function App() {
         store.getState().setBrainState(false, msg)
       }
     } finally {
+      clearFillerTimer()
+      if (deltaRaf) {
+        cancelAnimationFrame(deltaRaf)
+        deltaRaf = 0
+      }
+      pendingDelta = ''
       if (!stale()) {
         activeTaskRef.current = null
         speaker.current = null
@@ -347,9 +419,15 @@ export default function App() {
       return
     }
 
+    // If already actively listening/waking, repeated bare "Jarvis" stays quiet instead of re-greeting!
+    if (phase === 'listening' || phase === 'waking') {
+      listen(AWAIT_SPEECH_MS)
+      return
+    }
+
     store.getState().setPhase('waking')
 
-    // Always cancel any prior speech before starting the wake acknowledgement.
+    // Always cancel any prior speech before starting the brief wake acknowledgement.
     silence()
     const greeting = createSpeaker({ taskId: `wake_${Date.now().toString(36)}` })
     speaker.current = greeting
@@ -829,6 +907,7 @@ export default function App() {
 
   useEffect(() => {
     let raf = 0
+    let lastLevel = -1
 
     const pump = () => {
       const st = store.getState()
@@ -839,7 +918,11 @@ export default function App() {
           : voiceSession.isActive()
             ? micLevel()
             : 0
-      st.setLevel(lvl)
+      // Skip redundant 60fps Zustand commits when audio level hasn't meaningfully moved.
+      if (Math.abs(lvl - lastLevel) >= 0.015 || (lvl === 0 && lastLevel !== 0)) {
+        lastLevel = lvl
+        st.setLevel(lvl)
+      }
       raf = requestAnimationFrame(pump)
     }
     pump()

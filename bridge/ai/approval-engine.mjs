@@ -72,6 +72,7 @@ export class ApprovalEngine {
     reason = '',
     args = {},
     allowWrites = false,
+    ownerConfirmed = false,
   }) {
     const safeArgs = redactSecrets(JSON.stringify(args ?? {})).slice(0, 400)
 
@@ -110,6 +111,19 @@ export class ApprovalEngine {
       return result
     }
 
+    // Two-step owner preview-and-confirm Gmail send/modify: ONLY unforgeable runtime context flag
+    // (never an LLM-supplied tool argument!) satisfies this gate.
+    if ((policyTier === 'GMAIL_SEND' || policyTier === 'GMAIL_MODIFY') && ownerConfirmed === true && risk !== 'high') {
+      const result = {
+        approved: true,
+        decision: 'gmail_owner_confirmed',
+        policyTier,
+        reason: 'Owner explicitly confirmed exact Gmail action in conversation.',
+      }
+      this._recordAudit({ tool, risk, policyTier, argsPreview: safeArgs, decision: result.decision })
+      return result
+    }
+
     // Hard block: write-class / high-risk destructive actions are refused when ALLOW_WRITES=false.
     if (risk === 'high' && !allowWrites) {
       const result = {
@@ -122,15 +136,19 @@ export class ApprovalEngine {
       return result
     }
 
-    // One-time standing permission for verified T1 installed desktop apps on C:.
-    if (policyTier === 'T1_STANDING' && this._isStandingT1Allowed() && risk !== 'high') {
+    // Standing APP_CONTROL / T1 permission for verified installed apps, public URLs & ordinary browser media playback.
+    if (
+      (policyTier === 'APP_CONTROL' || policyTier === 'T1_STANDING') &&
+      (this.permissionStore?.hasCapability?.('APP_CONTROL') ?? this._isStandingT1Allowed()) &&
+      risk !== 'high'
+    ) {
       const result = {
         approved: true,
-        decision: 'standing_t1_approved',
-        policyTier: 'T1_STANDING',
-        reason: 'Standing T1 permission for verified installed application (launch/focus).',
+        decision: policyTier === 'APP_CONTROL' ? 'app_control_approved' : 'standing_t1_approved',
+        policyTier,
+        reason: 'Persistent APP_CONTROL permission enabled for routine app launch, browser navigation, and media playback.',
       }
-      this._recordAudit({ tool, risk, policyTier: 'T1_STANDING', argsPreview: safeArgs, decision: result.decision })
+      this._recordAudit({ tool, risk, policyTier, argsPreview: safeArgs, decision: result.decision })
       return result
     }
 
@@ -187,12 +205,38 @@ export class ApprovalEngine {
     })
   }
 
+  hasPending() {
+    return this.pending.size > 0
+  }
+
+  /** Return the most recent pending approval record (read-only metadata). */
+  getLatestPending() {
+    let latest = null
+    for (const { record } of this.pending.values()) {
+      if (!latest || record.createdAt >= latest.createdAt) latest = record
+    }
+    return latest
+  }
+
   decide(id, approved, note = '') {
     if (this.resolvedIds.has(id)) {
       return { ok: false, reason: 'Approval request already dispatched/resolved.' }
     }
     const slot = this.pending.get(id)
     if (!slot) return { ok: false, reason: 'Approval request not found or already resolved.' }
+    if (Date.now() >= slot.record.expiresAt) {
+      clearTimeout(slot.timer)
+      this.pending.delete(id)
+      this.resolvedIds.add(id)
+      this._recordAudit({ id, tool: slot.record.tool, risk: slot.record.risk, policyTier: slot.record.policyTier, decision: 'timed_out', note })
+      slot.resolve({
+        approved: false,
+        decision: 'timed_out',
+        policyTier: slot.record.policyTier ?? slot.record.risk.toUpperCase(),
+        reason: `Approval for "${slot.record.tool}" expired.`,
+      })
+      return { ok: false, reason: 'Approval request expired.' }
+    }
     this.pending.delete(id)
     this.resolvedIds.add(id)
     if (this.resolvedIds.size > 500) {

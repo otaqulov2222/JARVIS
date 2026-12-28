@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { useStore, type Blade } from '../store'
+import { humanizeActionLabel } from '../lib/action-labels'
 import { BRIDGE_HTTP_URL } from '../config'
 import { sanitisePanelHtml } from './sanitise'
 import { frameSpan, peaceScroll, pinchCount } from '../lib/hands'
@@ -723,7 +724,7 @@ export function BladeSweep() {
             // each one rather than silently swapping the text mid-sweep.
             <div className="blade-carrier">
               <span key={activeTool} className="blade-tool">
-                {activeTool}
+                {humanizeActionLabel(activeTool, useStore.getState().language)}
               </span>
             </div>
           )}

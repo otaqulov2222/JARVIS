@@ -105,7 +105,7 @@ def analyze_audio_quality(audio: np.ndarray, orig_sr: int, orig_channels: int) -
 
     verdict = "ok"
     reason = None
-    if rms < MIN_SPEECH_RMS or peak < 0.02 or active_frames == 0:
+    if (rms < MIN_SPEECH_RMS and active_frames < 8) or peak < 0.02 or active_frames == 0:
         verdict = "no_speech"
         reason = f"Audio energy below speech threshold (rms={rms:.4f}, peak={peak:.4f})."
     elif speech_sec < MIN_SPEECH_DURATION_SEC:
@@ -211,6 +211,11 @@ def main() -> int:
     )
     model.to("cpu")
     model.eval()
+    try:
+        cpu_n = os.cpu_count() or 4
+        torch.set_num_threads(max(2, min(16, cpu_n // 2)))
+    except Exception:
+        pass
     load_ms = int(round((time.perf_counter() - t_load) * 1000))
 
     emit({

@@ -23,8 +23,10 @@ import { fetchWeather } from '../web-weather.mjs'
 import { fetchFootballData } from '../web-football.mjs'
 import { fetchCurrencyRates } from '../web-currency.mjs'
 import { fetchInternetSpeed } from '../web-speedtest.mjs'
+import { fetchOnThisDay, searchWebKnowledge } from '../web-knowledge.mjs'
 import { defaultGmailService } from '../gmail/gmail-service.mjs'
 import { openTelegramChat } from '../windows/telegram-open-chat.mjs'
+import { startTelegramCall } from '../windows/telegram-call.mjs'
 import { checkTelegramInbox } from '../windows/telegram-inbox.mjs'
 import { createAndOpenDocument } from '../windows/doc-creator.mjs'
 import { redactSecrets } from './errors.mjs'
@@ -171,8 +173,11 @@ export class ToolRegistry {
     footballFn = fetchFootballData,
     currencyFn = fetchCurrencyRates,
     speedtestFn = fetchInternetSpeed,
+    onThisDayFn = fetchOnThisDay,
+    webKnowledgeFn = searchWebKnowledge,
     gmailService = defaultGmailService,
     openTelegramChatFn = openTelegramChat,
+    callTelegramFn = startTelegramCall,
     checkTelegramInboxFn = checkTelegramInbox,
     createDocFn = createAndOpenDocument,
     winDeps = {},
@@ -200,8 +205,11 @@ export class ToolRegistry {
     this.footballFn = footballFn
     this.currencyFn = currencyFn
     this.speedtestFn = speedtestFn
+    this.onThisDayFn = onThisDayFn
+    this.webKnowledgeFn = webKnowledgeFn
     this.gmailService = gmailService
     this.openTelegramChatFn = openTelegramChatFn
+    this.callTelegramFn = callTelegramFn
     this.checkTelegramInboxFn = checkTelegramInboxFn
     this.createDocFn = createDocFn
     this.winDeps = winDeps
@@ -1396,6 +1404,37 @@ export class ToolRegistry {
     })
 
     this.register({
+      name: 'web_on_this_day',
+      stage: 9,
+      source: 'web-knowledge',
+      description: 'Fetch real verified historical events for today (or a specific date) from Wikipedia On This Day API plus exact days remaining until New Year. Read-only.',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+      execute: async (_args = {}, ctx = {}) =>
+        this.onThisDayFn({ signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'web_search_knowledge',
+      stage: 9,
+      source: 'web-knowledge',
+      description: 'Search live verified encyclopedic and web facts across Uzbek/English/Russian Wikipedia and DuckDuckGo Instant Answer API for ANY topic. Read-only.',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        required: ['query'],
+        properties: {
+          query: { type: 'string' },
+        },
+      },
+      execute: async ({ query } = {}, ctx = {}) =>
+        this.webKnowledgeFn({ query, signal: ctx?.signal }),
+    })
+
+    this.register({
       name: 'telegram_check_inbox',
       stage: 9,
       source: 'telegram-inbox',
@@ -1426,6 +1465,26 @@ export class ToolRegistry {
       },
       execute: async ({ query, isSelfChat = false } = {}, ctx = {}) =>
         this.openTelegramChatFn({ query, isSelfChat, signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'telegram_call',
+      stage: 9,
+      source: 'telegram-call',
+      description: 'Start a Telegram Desktop audio or video call to one verified personal contact strictly via scoped TELEGRAM_DIRECT_SEND permission (blocks group/bulk calls; verifies active chat header before clicking any UIA-named Call button).',
+      risk: 'medium',
+      policyTier: 'TELEGRAM_DIRECT_SEND',
+      parameters: {
+        type: 'object',
+        required: ['contact'],
+        properties: {
+          contact: { type: 'string' },
+          callType: { type: 'string', enum: ['audio', 'video'] },
+          isGroupOrBulk: { type: 'boolean' },
+        },
+      },
+      execute: async ({ contact, callType = 'audio', isGroupOrBulk = false } = {}, ctx = {}) =>
+        this.callTelegramFn({ contact, callType, isGroupOrBulk, signal: ctx?.signal }),
     })
 
     this.register({

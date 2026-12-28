@@ -111,7 +111,7 @@ export class LocalGigaamStt {
     }
   }
 
-  async ensureStarted({ timeoutMs = 45_000 } = {}) {
+  async ensureStarted({ timeoutMs = 90_000 } = {}) {
     if (this._proc && this._readyPromise) return this._readyPromise
     const avail = this.getAvailability()
     if (!avail.ready) {

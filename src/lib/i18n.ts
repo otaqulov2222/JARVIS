@@ -200,6 +200,7 @@ export function uiStrings(lang: LangCode) {
         permissionDenied: 'Микрофон рухсати рад этилди',
         deviceLabel: 'Микрофон қурилмаси',
         testBtn: 'Микрофонни синаш (локал)',
+        holdHint: 'Гапириш учун босиб туринг',
       },
       voiceStates: {
         IDLE: 'Ўчиқ',
@@ -498,6 +499,7 @@ export function uiStrings(lang: LangCode) {
         permissionDenied: 'Microphone permission denied',
         deviceLabel: 'Microphone device',
         testBtn: 'Test microphone (local)',
+        holdHint: 'Hold to talk (release to send)',
       },
       voiceStates: {
         IDLE: 'Off',
@@ -798,6 +800,7 @@ export function uiStrings(lang: LangCode) {
       permissionDenied: 'Mikrofon ruxsati rad etildi',
       deviceLabel: 'Mikrofon qurilmasi',
       testBtn: 'Mikrofonni sinash (lokal)',
+      holdHint: "Gapirish uchun bosib turing (qo'yib yuborilsa bajariladi)",
     },
     voiceStates: {
       IDLE: "O'chiq",

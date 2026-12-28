@@ -176,6 +176,7 @@ test('SpeechService disables Groq STT by default, enforces transcriptions endpoi
   validWav.writeUInt16LE(16, 34)
   validWav.write('data', 36, 'ascii')
   validWav.writeUInt32LE(3200, 40)
+  for (let i = 0; i < 1600; i++) validWav.writeInt16LE(Math.round(0.25 * Math.sin((2 * Math.PI * 300 * i) / 16000) * 32767), 44 + i * 2)
   const out = await svcEnabled.transcribeAudio({ buffer: validWav, mimeType: 'audio/wav', requestedLanguage: 'uz' })
   assert.equal(seenUrl, GROQ_TRANSCRIPTION_URL)
   assert.equal(seenLang, 'uz')

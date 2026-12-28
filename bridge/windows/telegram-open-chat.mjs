@@ -90,22 +90,40 @@ function Emit-Result($obj) {
 }
 
 $bind = Resolve-CanonicalTelegramBinding
-if (-not $bind.ok -and $bind.hwnd -eq 0) {
+if (-not $bind.ok -and [int64]$bind.hwnd -eq 0) {
   Emit-Result @{ ok = $false; verified = $false; code = 'telegram_not_running'; error = 'Telegram Desktop ochiq emas.' }
 }
 
-$restored = Restore-CanonicalTelegramWindow -Hwnd ([IntPtr]([long]$bind.hwnd))
-$hwnd = [IntPtr]([long]$bind.hwnd)
-if (-not $restored.ok) {
-  $bind2 = Resolve-CanonicalTelegramBinding
-  if ($bind2.hwnd -ne 0) {
-    $hwnd = [IntPtr]([long]$bind2.hwnd)
-    $restored = Restore-CanonicalTelegramWindow -Hwnd $hwnd
+function Invoke-RobustTelegramRestore($initialBind) {
+  $b = $initialBind
+  $r = Restore-CanonicalTelegramWindow -Hwnd ([int64]$b.hwnd) -ExpectedPid ([int]$b.pid) -ExePath ([string]$b.executablePath)
+  if ($r.ok) {
+    return @{ ok = $true; bind = $b; restore = $r }
   }
+  # Retry once after short pause & re-bind (handles tray wake HWND recreation and Windows ForegroundLockTimeout).
+  Start-Sleep -Milliseconds 300
+  $b2 = Resolve-CanonicalTelegramBinding
+  if ($b2.ok -and [int64]$b2.hwnd -ne 0) {
+    $r2 = Restore-CanonicalTelegramWindow -Hwnd ([int64]$b2.hwnd) -ExpectedPid ([int]$b2.pid) -ExePath ([string]$b2.executablePath)
+    if ($r2.ok) {
+      return @{ ok = $true; bind = $b2; restore = $r2 }
+    }
+    return @{ ok = $false; bind = $b2; restore = $r2 }
+  }
+  return @{ ok = $false; bind = $b; restore = $r }
 }
-if (-not $restored.ok) {
-  Emit-Result @{ ok = $false; verified = $false; code = 'focus_failed'; error = "Telegram oynasini oldinga chiqarib bo'lmadi." }
+
+$rob = Invoke-RobustTelegramRestore $bind
+if (-not $rob.ok) {
+  $failCode = if ($rob.restore -and $rob.restore.code) { [string]$rob.restore.code } else { 'focus_failed' }
+  $failMsg = if ($failCode -eq 'tray_restore_failed') {
+    "Telegram jarayoni ishlamoqda, lekin tray'dan asosiy oynasini tiklab bo'lmadi."
+  } else {
+    "Telegram oynasini oldinga chiqarib bo'lmadi."
+  }
+  Emit-Result @{ ok = $false; verified = $false; code = $failCode; error = $failMsg }
 }
+$hwnd = [IntPtr]([int64]$rob.bind.hwnd)
 
 Start-Sleep -Milliseconds 180
 $titleBefore = [TgCanonWin32]::Title($hwnd)

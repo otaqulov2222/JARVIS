@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent } from 'react'
+import { useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { useStore } from '../../store'
 import { uiStrings } from '../../lib/i18n'
 import type { VoiceSessionSnapshot } from '../../lib/voice-session-controller'
@@ -10,6 +10,8 @@ export type ControlBarProps = {
   diagnosticsOpen?: boolean
   onSubmitText: (text: string) => void
   onToggleMic: () => void
+  onPttStart?: () => void
+  onPttEnd?: () => void
   onStopSpeaking: () => void
   onStopTask: () => void
   onToggleDiagnostics?: () => void
@@ -35,6 +37,8 @@ export function ControlBar({
   diagnosticsOpen = false,
   onSubmitText,
   onToggleMic,
+  onPttStart,
+  onPttEnd,
   onStopSpeaking,
   onStopTask,
   onToggleDiagnostics,
@@ -49,9 +53,13 @@ export function ControlBar({
   const t = uiStrings(language)
   const [draft, setDraft] = useState('')
   const lastSubmitRef = useRef<{ text: string; at: number }>({ text: '', at: 0 })
+  const holdingRef = useRef(false)
 
   const disabledInput = phase === 'offline' || phase === 'boot'
   const mic = deriveMicControlState(voiceSession)
+  // In Hold-to-Talk mode, NEVER disable the button during REQUESTING_PERMISSION —
+  // disabling mid-press drops pointer capture and aborts recording before it starts!
+  const micDisabled = disabledInput || (onPttStart ? mic.state === 'STOPPING' : mic.busy)
 
   // Honest real signal level: strictly 0 when microphone track is NOT live!
   const realSignal = mic.live ? Math.min(1, Math.max(0, level)) : 0
@@ -91,8 +99,27 @@ export function ControlBar({
     }
   }
 
-  const micAriaLabel = mic.live ? t.mic.off : t.mic.on
+  const micAriaLabel = mic.live ? t.mic.off : (onPttStart ? t.mic.holdHint : t.mic.on)
   const micStateText = t.voiceStates[mic.state] ?? t.voiceStates.IDLE
+
+  const handleMicPointerDown = (e: PointerEvent<HTMLButtonElement>) => {
+    if (!onPttStart || micDisabled) return
+    if (e.button !== 0 && e.pointerType === 'mouse') return
+    e.preventDefault()
+    holdingRef.current = true
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {
+      /* ignore */
+    }
+    onPttStart()
+  }
+
+  const handleMicPointerUp = () => {
+    if (!onPttEnd || !holdingRef.current) return
+    holdingRef.current = false
+    onPttEnd()
+  }
 
   return (
     <div className="cbar-wrap" role="region" aria-label={t.commandAria}>
@@ -163,8 +190,13 @@ export function ControlBar({
             ]
               .filter(Boolean)
               .join(' ')}
-            disabled={disabledInput || mic.busy}
-            onClick={onToggleMic}
+            disabled={micDisabled}
+            onPointerDown={onPttStart ? handleMicPointerDown : undefined}
+            onPointerUp={onPttEnd ? handleMicPointerUp : undefined}
+            onPointerCancel={onPttEnd ? handleMicPointerUp : undefined}
+            onLostPointerCapture={onPttEnd ? handleMicPointerUp : undefined}
+            onContextMenu={onPttStart ? (e) => e.preventDefault() : undefined}
+            onClick={onPttStart ? undefined : onToggleMic}
             aria-pressed={mic.live}
             aria-label={micAriaLabel}
             title={micAriaLabel}

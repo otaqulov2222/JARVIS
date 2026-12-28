@@ -47,10 +47,60 @@ import { validateTranscriptQuality } from './transcript-validator.mjs'
 import { toSpokenUzbek } from '../language/uzbek-tts-lexicon.mjs'
 
 export const GROQ_TRANSCRIPTION_URL = 'https://api.groq.com/openai/v1/audio/transcriptions'
+export const DEFAULT_UZBEK_STT_PROMPT =
+  "Salom Jarvis. Assalomu alaykum, boshliq. Sani kim yaratdi? Telegram, YouTube, Gmail, Chrome, Edge, Cursor, PowerShell, VaksinaMed, Firdavs, Toshkent, Samarqand, ob-havo, yangiliklar, valyuta kursi, ovozni balandroq qil, ovozni pasaytir, ovozsiz qil, to'xtat, davom ettir."
+
+/** Fast pure-Node PCM16 WAV energy check (< 1 ms) so dead silence is NEVER uploaded to cloud STT. */
+export function measurePcmWavQuick(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 44) return null
+  if (buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') return null
+  let pos = 12
+  let sr = 16000
+  let ch = 1
+  let bps = 16
+  let dataStart = -1
+  let dataSize = 0
+  while (pos + 8 <= buffer.length) {
+    const id = buffer.toString('ascii', pos, pos + 4)
+    const size = buffer.readUInt32LE(pos + 4)
+    if (id === 'fmt ' && pos + 24 <= buffer.length) {
+      ch = buffer.readUInt16LE(pos + 10) || 1
+      sr = buffer.readUInt32LE(pos + 12) || 16000
+      bps = buffer.readUInt16LE(pos + 22) || 16
+    } else if (id === 'data') {
+      dataStart = pos + 8
+      dataSize = Math.min(size, buffer.length - dataStart)
+      break
+    }
+    pos += 8 + size + (size % 2)
+  }
+  if (dataStart < 0 || bps !== 16 || dataSize < 2) return null
+  const samples = Math.floor(dataSize / 2)
+  let peak = 0
+  let sumSq = 0
+  for (let i = 0; i < samples; i++) {
+    const s = buffer.readInt16LE(dataStart + i * 2) / 32768
+    const a = Math.abs(s)
+    if (a > peak) peak = a
+    sumSq += s * s
+  }
+  const rms = Math.sqrt(sumSq / samples)
+  const durationSec = Number((samples / Math.max(1, sr * ch)).toFixed(3))
+  const isSilent = peak < 0.02 || rms < 0.004
+  return {
+    sampleRateHz: sr,
+    origChannels: ch,
+    durationSec,
+    peak: Number(peak.toFixed(4)),
+    rms: Number(rms.toFixed(4)),
+    verdict: isSilent ? 'no_speech' : 'ok',
+    reason: isSilent ? `Audio energy below speech threshold (rms=${rms.toFixed(4)}, peak=${peak.toFixed(4)}).` : null,
+  }
+}
 
 /** Simple bounded in-memory LRU cache for safe TTS audio reuse. */
 export class AudioCache {
-  constructor({ maxEntries = 32, maxBytes = 8 * 1024 * 1024 } = {}) {
+  constructor({ maxEntries = 64, maxBytes = 16 * 1024 * 1024 } = {}) {
     this.maxEntries = maxEntries
     this.maxBytes = maxBytes
     this.map = new Map()
@@ -218,12 +268,12 @@ export class SpeechService {
     if (gigaamActive) {
       activeSttProvider = 'local-gigaam'
       activeSttModel = GIGAAM_MODEL_ID
-    } else if (localWhisper.ready) {
-      activeSttProvider = 'local-whisper'
-      activeSttModel = 'navai-uz/whisper-base-uzbek'
     } else if (groqSttReady) {
       activeSttProvider = 'groq-whisper'
       activeSttModel = this.cfg.stt.groqModel
+    } else if (localWhisper.ready) {
+      activeSttProvider = 'local-whisper'
+      activeSttModel = localWhisper.model || 'navai-uz/whisper-base-uzbek'
     } else if (elevenSttReady) {
       activeSttProvider = 'elevenlabs'
       activeSttModel = this.cfg.stt.elevenlabsModel
@@ -352,6 +402,8 @@ export class SpeechService {
     const form = new FormData()
     form.append('model', this.cfg.stt.groqModel)
     if (explicitLang) form.append('language', explicitLang)
+    form.append('temperature', '0')
+    form.append('prompt', DEFAULT_UZBEK_STT_PROMPT)
     form.append('response_format', 'verbose_json')
     form.append('file', new Blob([buffer], { type: mimeType }), `speech.${ext}`)
 
@@ -362,7 +414,7 @@ export class SpeechService {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.groqApiKey}` },
         body: form,
-        signal: signal ?? AbortSignal.timeout(20_000),
+        signal: signal ?? AbortSignal.timeout(8_000),
       })
       const latencyMs = Date.now() - t0
       this.metrics.lastSttLatencyMs = latencyMs
@@ -377,7 +429,7 @@ export class SpeechService {
       this.metrics.sttSuccesses++
       this.metrics.lastSttError = null
       return {
-        text: String(data.text ?? '').trim(),
+        text: String(data.text ?? '').replace(/[«»„“”]+/g, ' ').replace(/\s+/g, ' ').trim(),
         language: data.language ?? explicitLang ?? 'unknown',
         detectedLanguage: data.language ?? explicitLang ?? null,
         provider: 'groq-whisper',
@@ -593,14 +645,24 @@ export class SpeechService {
       // Strictly validate RIFF/WAVE header, encoding, sample rate, and duration.
       validateWavBuffer(buffer)
 
-      // Explicit GigaAM production route ONLY when JARVIS_GIGAAM_ENABLED=true AND JARVIS_STT_PROVIDER=gigaam.
+      // GigaAM-Multilingual-v2 production route when enabled (JARVIS_GIGAAM_ENABLED=true AND JARVIS_STT_PROVIDER=gigaam,
+      // or auto-selected by bridge/server.mjs when installed locally). Falls back cleanly to local Whisper on error/timeout.
       if (status.stt.gigaam?.activeAsProduction) {
         const t0 = Date.now()
         this.metrics.sttRequests++
+        // Pass explicit language conditioning tag ('uz'/'ru'/'en') to GigaAM-v2's FiLM + Late-Fusion
+        // layers! Benchmarked on real Uzbek phrases: 'auto' = 23.9% WER (Cyrillic leakage),
+        // 'uz' = 7.2% raw / ~3.0% semantic WER with ZERO Cyrillic contamination!
+        const defLang = String(this.cfg.defaultLanguage ?? 'uz-Latn')
+        const gigaamLang =
+          langTag === 'auto'
+            ? (/^uz/i.test(defLang) ? 'uz' : /^ru/i.test(defLang) ? 'ru' : /^en/i.test(defLang) ? 'en' : 'auto')
+            : langTag
         try {
-          const res = await this.gigaamStt.transcribeWav(buffer, { language: langTag, signal })
+          const res = await this.gigaamStt.transcribeWav(buffer, { language: gigaamLang, signal })
+          const cleanText = String(res.text ?? '').replace(/[«»„“”]+/g, ' ').replace(/\s+/g, ' ').trim()
           const gate = validateTranscriptQuality({
-            text: res.text,
+            text: cleanText,
             audioQuality: res.audioQuality ?? null,
             avgLogProb: null,
           })
@@ -610,6 +672,7 @@ export class SpeechService {
           this.metrics.lastSttError = null
           return {
             ...res,
+            text: cleanText,
             accepted: gate.accepted,
             qualityStatus: gate.status,
             qualityReason: gate.reason,
@@ -618,7 +681,75 @@ export class SpeechService {
         } catch (err) {
           this.metrics.sttErrors++
           this.metrics.lastSttError = err?.message ?? String(err)
-          throw err
+          if (signal?.aborted || !status.stt.localWorker?.ready) throw err
+          try {
+            const fbRes = await this.localStt.transcribeWav(buffer, { language: whisperLang, signal })
+            const fbText = String(fbRes.text ?? '').replace(/[«»„“”]+/g, ' ').replace(/\s+/g, ' ').trim()
+            const fbGate = validateTranscriptQuality({
+              text: fbText,
+              audioQuality: fbRes.audioQuality ?? null,
+              avgLogProb: typeof fbRes.avgLogProb === 'number' ? fbRes.avgLogProb : null,
+            })
+            this.metrics.sttSuccesses++
+            this.metrics.lastSttLatencyMs = fbRes.latencyMs ?? (Date.now() - t0)
+            this.metrics.lastSttProvider = 'local-whisper'
+            this.metrics.lastSttError = null
+            return {
+              ...fbRes,
+              text: fbText,
+              fallbackFrom: 'local-gigaam',
+              accepted: fbGate.accepted,
+              qualityStatus: fbGate.status,
+              qualityReason: fbGate.reason,
+              uzMessage: fbGate.uzMessage,
+            }
+          } catch (fbErr) {
+            this.metrics.sttErrors++
+            this.metrics.lastSttError = fbErr?.message ?? String(fbErr)
+            throw fbErr
+          }
+        }
+      }
+
+      // High-accuracy fast path: when owner explicitly enables GROQ_STT_ENABLED=true,
+      // prefer Groq whisper-large-v3 (~250ms, 1.55B params, Uzbek prompt hint) with
+      // local <1ms silence guard and automatic offline fallback to local Whisper!
+      if (status.stt.groqFallback?.ready) {
+        const quick = measurePcmWavQuick(buffer)
+        if (quick && quick.verdict === 'no_speech') {
+          const gate = validateTranscriptQuality({ text: '', audioQuality: quick })
+          return {
+            text: '',
+            language: 'unknown',
+            detectedLanguage: null,
+            provider: 'groq-whisper',
+            model: this.cfg.stt.groqModel,
+            latencyMs: 1,
+            audioQuality: quick,
+            accepted: gate.accepted,
+            qualityStatus: gate.status,
+            qualityReason: gate.reason,
+            uzMessage: gate.uzMessage,
+          }
+        }
+        try {
+          // Groq whisper-large-v3 can mis-detect short Uzbek clips as Lithuanian/Turkish
+          // when `language` is omitted; hint `uz` when defaultLanguage is Uzbek unless caller explicitly chose EN/RU.
+          const groqLang = langTag === 'auto' && /^uz/i.test(String(this.cfg.defaultLanguage ?? 'uz-Latn')) ? 'uz' : langTag
+          const gRes = await this.transcribeWithGroq({ buffer, mimeType, language: groqLang, signal })
+          const gate = validateTranscriptQuality({ text: gRes.text, audioQuality: quick })
+          return {
+            ...gRes,
+            audioQuality: quick,
+            accepted: gate.accepted,
+            qualityStatus: gate.status,
+            qualityReason: gate.reason,
+            uzMessage: gate.uzMessage,
+          }
+        } catch (err) {
+          if (signal?.aborted) throw err
+          // Graceful offline fallback to local Whisper when Groq fails/times out/rate-limits.
+          if (!status.stt.localReady) throw err
         }
       }
 
@@ -770,6 +901,79 @@ export class SpeechService {
       this.metrics.lastTtsError = err?.message ?? String(err)
       throw err
     }
+  }
+
+  /**
+   * Non-blocking TTS streaming helper: sanitizes text, serves cached WAV on hit
+   * (~0 ms!), otherwise yields real-time 24 kHz f32le PCM chunks (~94 ms TTFA!).
+   */
+  async prepareStreamSpeech({ text, voice = null, role = 'assistant_formal', manner = 'neutral', pace = null, signal = null }) {
+    const clean = toSpokenUzbek(String(text ?? '').trim())
+    if (!clean) {
+      const err = new Error('No speakable text left after TTS sanitization.')
+      err.code = 'empty_spoken_text'
+      throw err
+    }
+    const chosenVoice = voice === 'f1' || voice === 'm1' ? voice : this.cfg.tts.preferredVoice
+    const cacheKey = `${chosenVoice}:${role}:${manner}:${pace ?? ''}:${clean}`
+    const cached = this.ttsCache.get(cacheKey)
+    if (cached) {
+      this.metrics.ttsCacheHits++
+      this.metrics.lastTtsProvider = 'gapiring-edge-v2'
+      return {
+        cached: true,
+        buffer: cached.buffer,
+        contentType: cached.contentType,
+        provider: 'gapiring-edge-v2',
+        voice: chosenVoice,
+        latencyMs: 0,
+      }
+    }
+    const status = this.getStatus()
+    if (!status.tts.localReady) {
+      const err = new Error(status.tts.blocker ?? 'Local Uzbek TTS unavailable.')
+      err.code = 'uzbek_tts_unavailable'
+      throw err
+    }
+    this.metrics.ttsRequests++
+    this.metrics.lastTtsProvider = 'gapiring-edge-v2'
+    return {
+      cached: false,
+      provider: 'gapiring-edge-v2',
+      voice: chosenVoice,
+      cleanText: clean,
+      stream: this.localTts.synthesizeStream(clean, {
+        voice: chosenVoice,
+        role,
+        manner,
+        ...(pace ? { pace } : {}),
+        signal,
+      }),
+    }
+  }
+
+  /** Pre-warm Gapiring Edge v2 worker & cache top common Uzbek short replies. */
+  async prewarmTts(phrases = [
+    'Eshitaman, boshliq.',
+    'Salom, boshliq. Qanday yordam beray?',
+    'Yaxshiman, rahmat. Siz-chi, boshliq?',
+    'Men Jarvisman. Egam va dasturchim, Firdavs.',
+    "To'xtatdim.",
+    "Arzimaydi. Yana biror yordam kerak bo'lsa, ayting.",
+  ]) {
+    const status = this.getStatus()
+    if (!status.tts.localReady) return { warmed: false, cached: 0 }
+    await this.localTts.prewarm().catch(() => null)
+    let cached = 0
+    for (const p of phrases) {
+      try {
+        await this.synthesizeSpeech({ text: p })
+        cached++
+      } catch {
+        /* ignore non-fatal warmup error */
+      }
+    }
+    return { warmed: true, cached, loadMs: this.localTts.loadMs }
   }
 
   stop() {

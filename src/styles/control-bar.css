@@ -107,6 +107,8 @@
   text-transform: uppercase;
   white-space: nowrap;
   cursor: pointer;
+  touch-action: none;
+  user-select: none;
   transition:
     background var(--dur-fast) var(--ease-standard),
     border-color var(--dur-fast) var(--ease-standard),
@@ -186,6 +188,8 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  touch-action: none;
+  user-select: none;
   transition:
     transform var(--dur-fast) var(--ease-standard),
     border-color var(--dur-fast) var(--ease-standard),

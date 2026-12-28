@@ -64,6 +64,9 @@ export type SessionCallbacks = {
   onStartVoiceLoop: (deviceId: string, gen: number) => Promise<void>
   onStopVoiceLoop: () => void
   onCancelActiveWork: () => void
+  onStartHoldToTalk?: (deviceId: string, gen: number) => Promise<void>
+  onEndHoldToTalk?: (gen: number) => Promise<void>
+  onCancelHoldToTalk?: () => void
   onStatus?: (msg: string, isError?: boolean) => void
 }
 
@@ -308,6 +311,103 @@ class VoiceSessionController {
       this.pushEvent('IDLE', 'manual_stop_latched')
       this.callbacks?.onStatus?.(this.statusMessage, false)
     } finally {
+      this.busyTransition = false
+      this.emit()
+    }
+  }
+
+  async startHoldToTalk(): Promise<boolean> {
+    if (this.busyTransition) return false
+    if (this.sessionActive && this.state === 'RECORDING') return true
+    this.manualStopLatch = false
+    const gen = ++this.sessionGen
+    this.busyTransition = true
+    this.lastError = null
+    this.statusMessage = 'Buyruq yozilmoqda…'
+    this.state = 'REQUESTING_PERMISSION'
+    this.pushEvent('REQUESTING_PERMISSION', `ptt_gen=${gen}`)
+    this.emit()
+
+    const aborted = () => gen !== this.sessionGen || this.manualStopLatch
+    try {
+      await getMic(this.selectedDeviceId || undefined)
+      if (aborted()) {
+        releaseMic()
+        return false
+      }
+      if (!hasLiveMicTrack()) throw new Error('Mikrofon treki faol bo‘lmadi.')
+      await startAnalyser(this.selectedDeviceId || undefined)
+      if (aborted()) {
+        releaseMic()
+        return false
+      }
+      this.sessionId = `ptt_${Date.now().toString(36)}`
+      this.sessionActive = true
+      await this.callbacks?.onStartHoldToTalk?.(this.selectedDeviceId, gen)
+      if (aborted()) {
+        this.callbacks?.onCancelHoldToTalk?.()
+        releaseMic()
+        this.sessionActive = false
+        this.sessionId = null
+        return false
+      }
+      this.state = 'RECORDING'
+      this.statusMessage = 'Gapiring — qo‘yib yuborilsa bajariladi'
+      this.pushEvent('RECORDING', this.sessionId)
+      this.emit()
+      return true
+    } catch (err) {
+      if (aborted()) {
+        releaseMic()
+        return false
+      }
+      releaseMic()
+      this.sessionActive = false
+      this.sessionId = null
+      this.manualStopLatch = true
+      const msg =
+        err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')
+          ? 'Mikrofonga ruxsat rad etildi — brauzer sozlamalaridan ruxsat bering.'
+          : err instanceof DOMException && (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError')
+            ? 'Mikrofon qurilmasi topilmadi — qurilma ulanganini tekshiring.'
+            : err instanceof Error && err.message
+              ? err.message
+              : 'Mikrofonni ishga tushirib bo‘lmadi.'
+      this.state = 'ERROR'
+      this.lastError = msg
+      this.statusMessage = msg
+      this.pushEvent('ERROR', msg)
+      this.callbacks?.onStatus?.(msg, true)
+      this.emit()
+      return false
+    } finally {
+      this.busyTransition = false
+    }
+  }
+
+  /** Stop hold-to-talk capture immediately, turn OS mic OFF, and transcribe/execute the heard segment. */
+  async endHoldToTalk(): Promise<void> {
+    if (!this.sessionActive && this.state !== 'RECORDING' && this.state !== 'REQUESTING_PERMISSION') return
+    const gen = this.sessionGen
+    this.manualStopLatch = true
+    this.sessionActive = false
+    this.sessionId = null
+    this.state = 'TRANSCRIBING'
+    this.statusMessage = 'Ovoz tahlil qilinmoqda…'
+    this.pushEvent('TRANSCRIBING', `ptt_end=${gen}`)
+    this.emit()
+    try {
+      await this.callbacks?.onEndHoldToTalk?.(gen)
+    } finally {
+      releaseMic()
+      if (
+        this.sessionGen === gen &&
+        (this.state === 'TRANSCRIBING' || this.state === 'RECORDING' || this.state === 'REQUESTING_PERMISSION')
+      ) {
+        this.state = 'IDLE'
+        this.statusMessage = 'Mikrofon o‘chirildi'
+        this.pushEvent('IDLE', 'ptt_submitted')
+      }
       this.busyTransition = false
       this.emit()
     }

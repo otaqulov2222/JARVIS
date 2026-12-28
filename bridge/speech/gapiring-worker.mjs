@@ -119,6 +119,15 @@ parentPort.on('message', async (msg) => {
   if (msg.type === 'shutdown') {
     process.exit(0)
   }
+  if (msg.type === 'warmup') {
+    try {
+      await ensureLoaded()
+      parentPort.postMessage({ type: 'warmed', loadMs: null })
+    } catch (err) {
+      parentPort.postMessage({ type: 'warmed', error: err?.message ?? String(err) })
+    }
+    return
+  }
   if (msg.type !== 'synthesize') return
 
   const { id, text, voice = 'm1', role = 'assistant_formal', manner = 'neutral', pace, streamChunks = false } = msg

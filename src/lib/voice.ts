@@ -1,5 +1,5 @@
 import { BRIDGE_HTTP_URL } from '../config'
-import { getMic } from './audio'
+import { getFilteredMic, getMic, releaseMic } from './audio'
 import { speakingNow, speakingSince } from './tts'
 import { startVad, type Vad } from './vad'
 import { caps, healthSnapshot } from './capabilities'
@@ -557,7 +557,7 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
         diag.pipeline.stage = 'cancelled'
         return
       }
-      const said = (data.text ?? '').trim()
+      const said = stripStraySttPunct(data.text ?? '')
       diag.lastError = ''
       diag.pipeline.stage = 'stt_responded'
       diag.pipeline.sttProvider = data.provider ?? ''
@@ -716,6 +716,359 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
     },
     live: () => vad?.live() ?? false,
   }
+}
+
+export type PttCapture = {
+  /** Stop recording, immediately release the mic, transcribe & execute captured speech. */
+  stopAndSubmit: () => Promise<void>
+  /** Abort capture and release mic without transcribing. */
+  cancel: () => void
+}
+
+function stripStraySttPunct(text: string): string {
+  return String(text ?? '')
+    .replace(/[«»„“”]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s.,;:!?]+(?=\S)/, '')
+    .trim()
+}
+function pickPttMime(): string {
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/ogg;codecs=opus',
+    'audio/mp4',
+  ]
+  for (const m of candidates) {
+    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) return m
+  }
+  return ''
+}
+
+/**
+ * Push-to-Talk (Hold-to-Talk) capture with dynamic SNR-based voice isolation.
+ *   - Starts recording immediately on press from the live hardware mic stream
+ *     (zero VAD start delay, zero risk of suspended AudioContext silence).
+ *   - On release, IMMEDIATELY stops & releases the OS microphone, applies
+ *     `isolateDominantVoice()` in memory (90 Hz high-pass, soft SNR downward
+ *     expander for distant chatter, safe peak normalization), encodes 16 kHz WAV,
+ *     transcribes via local Whisper (`auto`), and executes right away.
+ */
+export async function startPttCapture(h: {
+  deviceId?: string
+  signal?: AbortSignal
+  onPartial?: (text: string) => void
+  onTranscribing?: () => void
+  onTranscriptRejected?: (uzMessage: string, status: string) => void
+  onUtterance: (text: string) => void
+  onError: (message: string) => void
+}): Promise<PttCapture> {
+  const uiLang = useStore.getState().language
+  const errs = uiStrings(uiLang).errors
+  const stream = await getFilteredMic(h.deviceId || undefined)
+
+  if (typeof MediaRecorder === 'undefined') {
+    releaseMic()
+    h.onError(errs.noRecorder)
+    return { stopAndSubmit: async () => {}, cancel: () => {} }
+  }
+
+  // Single-pipeline Push-to-Talk:
+  // When the local Bridge STT (GigaAM-Multilingual-v2) is ready, DO NOT run Chrome's
+  // SpeechRecognition in parallel — dual capture caused WO Mic contention, late starts
+  // ("dasturini"), clipped endings ("telegram dasturini"), and gibberish ("das jura no").
+  // Keep SpeechRecognition strictly as a keyless fallback when Bridge STT is unavailable.
+  const useBridgeStt = Boolean(caps().stt)
+  const SrCtor =
+    !useBridgeStt && typeof window !== 'undefined'
+      ? ((window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any }).SpeechRecognition ??
+         (window as unknown as { webkitSpeechRecognition?: any }).webkitSpeechRecognition)
+      : null
+  let sr: any = null
+  let srFinal = ''
+  let srInterim = ''
+  let srFailed = false
+  let srEnded = false
+  let srStartedAt = 0
+  let srEndWaiter: (() => void) | null = null
+  const pressStartedAt = Date.now()
+  if (SrCtor) {
+    try {
+      sr = new SrCtor()
+      sr.lang = speechTagForLanguage(uiLang)
+      sr.continuous = true
+      sr.interimResults = true
+      sr.maxAlternatives = 1
+      sr.onstart = () => {
+        if (!srStartedAt) srStartedAt = Date.now()
+      }
+      sr.onresult = (ev: any) => {
+        let f = ''
+        let intr = ''
+        for (let i = 0; i < ev.results.length; i++) {
+          const r = ev.results[i]
+          const txt = String(r?.[0]?.transcript ?? '')
+          if (r.isFinal) f += `${txt} `
+          else intr += `${txt} `
+        }
+        srFinal = f.replace(/\s+/g, ' ').trim()
+        srInterim = intr.replace(/\s+/g, ' ').trim()
+        const combined = `${srFinal} ${srInterim}`.replace(/\s+/g, ' ').trim()
+        if (combined) h.onPartial?.(combined)
+      }
+      sr.onerror = (ev: any) => {
+        const code = String(ev?.error ?? '')
+        if (code && code !== 'no-speech' && code !== 'aborted') srFailed = true
+      }
+      sr.onend = () => {
+        srEnded = true
+        if (srEndWaiter) {
+          const w = srEndWaiter
+          srEndWaiter = null
+          w()
+        }
+      }
+      sr.start()
+    } catch {
+      sr = null
+      srFailed = true
+    }
+  }
+
+  const mime = pickPttMime()
+  const parts: Blob[] = []
+  let recorder: MediaRecorder | null = null
+  const startedAt = Date.now()
+  let cancelled = false
+  let finished = false
+
+  try {
+    recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
+  } catch {
+    recorder = new MediaRecorder(stream)
+  }
+  recorder.ondataavailable = (e) => {
+    if (e.data && e.data.size) parts.push(e.data)
+  }
+  recorder.start(50)
+  diag.running = true
+  diag.pipeline.stage = 'ptt_recording'
+  diag.pipeline.lastError = ''
+
+  // Hard 20s wall-clock cap so a stuck key can never overflow the 30s WAV decoder.
+  const hardCap = setTimeout(() => {
+    if (!finished && !cancelled) void stopAndSubmit()
+  }, 20_000)
+
+  const cleanupRecorder = () => {
+    clearTimeout(hardCap)
+    diag.running = false
+    releaseMic()
+  }
+
+  const stopAndSubmit = async () => {
+    if (finished || cancelled) return
+    finished = true
+    const rec = recorder
+    recorder = null
+    const rawDurationMs = Math.max(0, Date.now() - startedAt)
+
+    // Stop SpeechRecognition & MediaRecorder IN PARALLEL *BEFORE* calling releaseMic()!
+    // Killing the hardware track before `sr.stop()` truncated final words like "och"!
+    const recPromise = new Promise<Blob>((resolveBlob) => {
+      if (!rec) {
+        resolveBlob(new Blob([], { type: mime || 'audio/webm' }))
+        return
+      }
+      const type = rec.mimeType || mime || 'audio/webm'
+      if (rec.state === 'inactive') {
+        resolveBlob(new Blob(parts, { type }))
+        return
+      }
+      const fallback = setTimeout(() => resolveBlob(new Blob(parts, { type })), 600)
+      rec.onstop = () => {
+        clearTimeout(fallback)
+        resolveBlob(new Blob(parts, { type }))
+      }
+      try {
+        rec.stop()
+      } catch {
+        clearTimeout(fallback)
+        resolveBlob(new Blob(parts, { type }))
+      }
+    })
+
+    // Give Google uz-UZ SpeechRecognition up to 1100 ms to emit its final word cleanly.
+    const srPromise = (sr && !srEnded && !srFailed)
+      ? new Promise<void>((resolveSr) => {
+          const timer = setTimeout(() => {
+            srEndWaiter = null
+            resolveSr()
+          }, 1100)
+          srEndWaiter = () => {
+            clearTimeout(timer)
+            resolveSr()
+          }
+          try { sr.stop() } catch { clearTimeout(timer); srEndWaiter = null; resolveSr() }
+        })
+      : Promise.resolve().then(() => {
+          if (sr) { try { sr.abort() } catch { /* noop */ } }
+        })
+
+    const [blob] = await Promise.all([recPromise, srPromise])
+
+    // Turn OS microphone indicator OFF immediately once BOTH capture legs finish!
+    cleanupRecorder()
+    parts.length = 0
+
+    const srText = stripStraySttPunct(`${srFinal} ${srInterim}`)
+    const srConnectDelayMs = srStartedAt ? Math.max(0, srStartedAt - pressStartedAt) : 9999
+    const srWords = srText.split(/\s+/).filter(Boolean)
+    const srLooksTruncated = Boolean(srText) && (srConnectDelayMs > 450 || (srWords.length === 1 && rawDurationMs >= 1150))
+    sr = null
+
+    // Ignore accidental ultra-short taps cleanly without error spam.
+    if (rawDurationMs < 200 || (blob.size < 300 && !srText)) {
+      diag.pipeline.stage = 'ptt_too_short'
+      return
+    }
+
+    // Fast path: complete Google uz-UZ SpeechRecognition transcript (started on time & not truncated).
+    if (!srFailed && srText && !srLooksTruncated && /[A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ0-9]{2,}/.test(srText)) {
+      diag.heard = srText
+      diag.heardAt = Date.now()
+      diag.accepted++
+      diag.dropped = ''
+      diag.pipeline.stage = 'forwarded_to_ai'
+      diag.pipeline.sttProvider = 'browser-speech-uz'
+      diag.pipeline.sttModel = speechTagForLanguage(uiLang)
+      diag.pipeline.sttLatencyMs = 0
+      diag.pipeline.transcript = srText
+      diag.pipeline.qualityStatus = 'ok'
+      h.onUtterance(srText)
+      return
+    }
+
+    if (!caps().stt) {
+      if (srText) {
+        h.onUtterance(srText)
+        return
+      }
+      h.onError(errs.sttFailed)
+      return
+    }
+
+    const t0 = performance.now()
+    diag.pipeline.stage = 'vad_ended'
+    diag.pipeline.rawMime = blob.type || 'unknown'
+    diag.pipeline.rawBytes = blob.size
+    diag.pipeline.rawDurationMs = Math.round(rawDurationMs)
+    // Show instant feedback right when the user releases the mic!
+    h.onTranscribing?.()
+    try {
+      const { wavBlob, durationSec, sampleRateHz } = await convertBlobToPcmWav(blob, { signal: h.signal })
+      diag.pipeline.stage = 'wav_encoded'
+      diag.pipeline.wavBytes = wavBlob.size
+      diag.pipeline.wavDurationSec = durationSec
+      diag.pipeline.sampleRateHz = sampleRateHz
+      diag.pipeline.channels = 1
+      diag.pipeline.stage = 'stt_posted'
+
+      const gigaamReqLang = uiLang.startsWith('ru') ? 'ru' : uiLang.startsWith('en') ? 'en' : 'uz'
+      const res = await fetch(`${BRIDGE_HTTP_URL}/stt`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'audio/wav',
+          'x-jarvis-lang': gigaamReqLang,
+        },
+        body: wavBlob,
+        signal: h.signal,
+      })
+      diag.idleMs = Math.round(performance.now() - t0)
+      diag.lastLatencyMs = diag.idleMs
+      diag.pipeline.httpStatus = res.status
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({} as { error?: string; code?: string }))
+        diag.lastError = `stt ${res.status}${body.code ? `:${body.code}` : ''}`
+        diag.pipeline.stage = 'error'
+        diag.pipeline.lastError = body.error || `HTTP ${res.status}`
+        h.onError(`${errs.sttFailed} (${body.code || res.status})`)
+        return
+      }
+      const data = (await res.json()) as {
+        text?: string
+        provider?: string
+        model?: string
+        latencyMs?: number
+        accepted?: boolean
+        qualityStatus?: string
+        qualityReason?: string | null
+        uzMessage?: string | null
+        avgLogProb?: number | null
+        audioQuality?: { speechDurationSec?: number; rms?: number } | null
+      }
+      if (cancelled || h.signal?.aborted) return
+      const rawSaid = stripStraySttPunct(data.text ?? '')
+      const whisperWords = rawSaid.split(/\s+/).filter(Boolean)
+      const useSrFallback = !rawSaid || data.accepted === false || (srText && srWords.length > whisperWords.length)
+      const said = (useSrFallback && srText ? srText : rawSaid).trim()
+      diag.pipeline.stage = 'stt_responded'
+      diag.pipeline.sttProvider = data.provider ?? ''
+      diag.pipeline.sttModel = data.model ?? ''
+      diag.pipeline.sttLatencyMs = data.latencyMs ?? diag.idleMs
+      diag.pipeline.transcript = said
+      diag.pipeline.qualityStatus = data.qualityStatus ?? (said ? 'ok' : 'no_speech')
+      diag.pipeline.qualityReason = data.qualityReason ?? ''
+      diag.pipeline.avgLogProb = typeof data.avgLogProb === 'number' ? data.avgLogProb : null
+      diag.pipeline.speechDurationSec = data.audioQuality?.speechDurationSec ?? 0
+      diag.pipeline.rms = data.audioQuality?.rms ?? 0
+
+      if ((data.accepted === false && !srText) || !said) {
+        diag.pipeline.stage = data.qualityStatus === 'no_speech' ? 'no_speech' : 'rejected_quality'
+        const uzMsg = data.uzMessage || "Gapingizni aniq tushunmadim. Iltimos, qayta ayting."
+        h.onTranscriptRejected?.(uzMsg, data.qualityStatus ?? 'uncertain')
+        h.onError(uzMsg)
+        return
+      }
+      diag.heard = said
+      diag.heardAt = Date.now()
+      diag.accepted++
+      diag.dropped = ''
+      diag.pipeline.stage = 'forwarded_to_ai'
+      h.onUtterance(said)
+    } catch (err) {
+      if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) return
+      const msg = err instanceof Error ? err.message : String(err)
+      diag.lastError = msg
+      diag.pipeline.stage = 'error'
+      diag.pipeline.lastError = msg
+      h.onError(`${errs.sttFailed} ${msg}`)
+    }
+  }
+
+  const cancel = () => {
+    if (cancelled) return
+    cancelled = true
+    finished = true
+    if (sr) {
+      try { sr.abort() } catch { /* noop */ }
+      sr = null
+    }
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.ondataavailable = null
+        recorder.onstop = null
+        recorder.stop()
+      } catch {
+        /* ignore */
+      }
+    }
+    recorder = null
+    parts.length = 0
+    cleanupRecorder()
+  }
+
+  return { stopAndSubmit, cancel }
 }
 
 /* -------------------------------------------------------------------------- */

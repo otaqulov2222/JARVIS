@@ -26,6 +26,8 @@ export function Hud({
   onResetSession,
   onApproval,
   onPushToTalk,
+  onPttStart,
+  onPttEnd,
   onStopSpeaking,
   onStopTask,
   onToggleDiagnostics,
@@ -36,6 +38,8 @@ export function Hud({
   onResetSession?: () => void
   onApproval?: (id: string, approved: boolean) => void
   onPushToTalk?: () => void
+  onPttStart?: () => void
+  onPttEnd?: () => void
   onStopSpeaking?: () => void
   onStopTask?: () => void
   onToggleDiagnostics?: () => void
@@ -260,6 +264,8 @@ export function Hud({
           diagnosticsOpen={diagnosticsOpen}
           onSubmitText={onSubmitText}
           onToggleMic={onPushToTalk}
+          onPttStart={onPttStart}
+          onPttEnd={onPttEnd}
           onStopSpeaking={onStopSpeaking}
           onStopTask={onStopTask ?? onStopSpeaking}
           onToggleDiagnostics={onToggleDiagnostics}

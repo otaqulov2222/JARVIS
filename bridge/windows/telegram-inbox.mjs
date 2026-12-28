@@ -14,6 +14,7 @@
 import { runWindowsScript } from './native-runner.mjs'
 import { PS_CANONICAL_TELEGRAM_BINDING_HELPER } from './telegram-binding.mjs'
 import { redactOtpCodes } from '../gmail/gmail-codec.mjs'
+import { checkTelegramInboxMtproto } from '../telegram/telegram-mtproto.mjs'
 
 export function extractUnreadBadgeCount(windowTitle = '') {
   const clean = String(windowTitle ?? '').replace(/[\u200E\u200F\u202A-\u202E\uFEFF]/g, '').trim()
@@ -192,7 +193,17 @@ export async function checkTelegramInbox({
   outputLanguage = 'uz-Latn',
   signal,
   runner = runWindowsScript,
+  mtprotoCheckFn = checkTelegramInboxMtproto,
 } = {}) {
+  // Primary EXACT source: official Telegram MTProto API (returns ALL unread personal contacts,
+  // groups, channels, exact counts, timestamps, and OTP-redacted previews!).
+  if (typeof mtprotoCheckFn === 'function') {
+    const mt = await mtprotoCheckFn({ outputLanguage, signal }).catch(() => null)
+    if (mt?.ok && mt?.verified) {
+      return mt
+    }
+  }
+
   try {
     const res = await runner({
       script: PS_TELEGRAM_INBOX_SCRIPT,

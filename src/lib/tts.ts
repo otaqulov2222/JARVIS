@@ -469,9 +469,23 @@ function shape(text: string): string {
   if (isUz) {
     s = s
       .replace(/\bJ\.A\.R\.V\.I\.S\.?\b/gi, 'Jarvis')
-      .replace(/\bJARVIS(?=(?:man|ning|ga|ni|da|dan)?\b)/gi, 'Jarvis')
+      .replace(/\bJARVIS(?=(?:man|ning|ga|ni|da|dan|im|dek|siz)?\b)/gi, 'Jarvis')
       .replace(/\bYouTube\b/gi, 'Yutub')
       .replace(/\bVaksinaMed\b/gi, 'Vaksina Med')
+      .replace(/\bGoogle\s+Chrome\b/gi, 'Gugl Xrom')
+      .replace(/\bChrome\b/gi, 'Xrom')
+      .replace(/\bGmail\b/gi, 'Jimeyl')
+      .replace(/\bWi-?Fi\b/gi, 'Vay-fay')
+      .replace(/\bCursor\b/gi, 'Kursor')
+      .replace(/\bPowerShell\b/gi, 'Pauer Shell')
+      .replace(/\bChatGPT\b/gi, 'Chat Ji-Pi-Ti')
+      .replace(/\bAI\b/g, 'Ey-Ay')
+      .replace(/\bIT\b/g, 'Ay-Ti')
+      .replace(/\bUSB\b/g, 'Yu-Es-Bi')
+      .replace(/\bPDF\b/g, 'Pi-Di-Ef')
+      .replace(/\bVPN\b/g, 'Vi-Pi-En')
+      .replace(/\bSMS\b/g, 'Es-Em-Es')
+      .replace(/\bURL\b/g, 'Yu-Ar-El')
     s = verbalizeUzbekNumbers(s)
   } else {
     s = s
@@ -480,8 +494,14 @@ function shape(text: string): string {
   }
 
   s = s
+    .replace(/\s*[—–]\s*/g, ', ')
+    .replace(/\s+-\s+/g, ', ')
+    .replace(/[«»“”"]/g, ' ')
+    .replace(/:\s+/g, ', ')
+    .replace(/,\s*,+/g, ',')
     .replace(/\s+([.,!?;:])/g, '$1')
     .replace(/[,:;]\s*([.!?])/g, '$1')
+    .replace(/\.{2,}/g, '.')
     .replace(/\s+/g, ' ')
     .trim()
 
@@ -513,6 +533,7 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
   let pumping = false
 
   let currentAudio: HTMLAudioElement | null = null
+  const activeStreamSources = new Set<AudioBufferSourceNode>()
   const inFlightAborts = new Set<AbortController>()
   let nativeInFlight = false
   let drained: Array<() => void> = []
@@ -542,6 +563,11 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
       try { ac.abort() } catch { /* noop */ }
     }
     inFlightAborts.clear()
+    for (const node of activeStreamSources) {
+      try { node.stop() } catch { /* noop */ }
+      try { node.disconnect() } catch { /* noop */ }
+    }
+    activeStreamSources.clear()
     if (currentAudio) {
       try {
         currentAudio.onplaying = null
@@ -631,9 +657,164 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
     return null
   }
 
-  /** Start generating an item's audio if it hasn't begun. */
+  /** Start generating an item's audio if it hasn't begun.
+   *  For Uzbek local Gapiring streaming (`POST /tts/stream`), synthesis starts
+   *  inside `speakOne` directly so we hit ~94 ms TTFA without duplicate POSTs. */
+  const useLocalGapiringStream = (lang: 'uz' | 'en' | 'ru') =>
+    lang === 'uz' && BACKEND === 'bridge' && caps().tts && !USE_ELEVENLABS
+
   const prime = (item: Item | undefined) => {
-    if (item && item.audio === undefined) item.audio = synthesise(item.text, item.lang)
+    if (!item || item.audio !== undefined) return
+    if (useLocalGapiringStream(item.lang)) {
+      item.audio = null
+      return
+    }
+    item.audio = synthesise(item.text, item.lang)
+  }
+
+  /** Stream raw 24 kHz f32le PCM chunks from Bridge `/tts/stream` and schedule them
+   *  immediately on Web Audio (or play instant cached WAV if server hit AudioCache). */
+  async function streamAndPlayUzbek(text: string): Promise<boolean> {
+    const t0 = performance.now()
+    const ac = new AbortController()
+    inFlightAborts.add(ac)
+    let raf = 0
+    try {
+      const res = await fetch(`${BRIDGE_HTTP_URL}/tts/stream`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text }),
+        signal: ac.signal,
+      })
+      if (isStale()) return true
+      if (!res.ok) return false
+
+      const providerHdr = res.headers.get('x-jarvis-tts-provider')
+      if (providerHdr) diag.engine = providerHdr as typeof diag.engine
+      const ct = (res.headers.get('content-type') || '').toLowerCase()
+
+      // Instant AudioCache hit -> decode & play cached WAV directly (~0 ms synth!).
+      if (ct.includes('audio/wav') || ct.includes('audio/mpeg')) {
+        diag.lastLatencyMs = Math.round(performance.now() - t0)
+        const blobUrl = URL.createObjectURL(await res.blob())
+        if (isStale()) {
+          URL.revokeObjectURL(blobUrl)
+          return true
+        }
+        await playUrl(blobUrl, text)
+        return true
+      }
+
+      if (!res.body) return false
+      const ctx = outputContext()
+      if (!ctx) return false
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {})
+      }
+
+      const sampleRate = Number(res.headers.get('x-jarvis-sample-rate') || '24000') || 24000
+      const gain = ctx.createGain()
+      // Match normalizeSpeechPcm loudness (+4.3 dB) cleanly with limiter below 0 dBFS.
+      gain.gain.value = 1.65
+      const limiter = ctx.createDynamicsCompressor()
+      limiter.threshold.value = -3.0
+      limiter.knee.value = 6.0
+      limiter.ratio.value = 12.0
+      limiter.attack.value = 0.003
+      limiter.release.value = 0.08
+      const analyser = ctx.createAnalyser()
+      analyser.fftSize = 256
+      gain.connect(limiter)
+      limiter.connect(analyser)
+      analyser.connect(ctx.destination)
+
+      const bins = new Uint8Array(analyser.frequencyBinCount)
+      const tick = () => {
+        if (isStale()) return
+        analyser.getByteFrequencyData(bins as Uint8Array<ArrayBuffer>)
+        let sum = 0
+        for (let i = 2; i < bins.length; i++) sum += bins[i]
+        outLevel = Math.min(1, (sum / (bins.length - 2) / 255) * 3.5)
+        raf = requestAnimationFrame(tick)
+      }
+
+      diag.spoken++
+      diag.lastText = text.slice(0, 60)
+      diag.voice = 'gapiring-edge-v2 (m1)'
+
+      const reader = res.body.getReader()
+      let carry = new Uint8Array(0)
+      let nextStart = 0
+      let startedAny = false
+      let lastEndWait: Promise<void> = Promise.resolve()
+
+      for (;;) {
+        if (isStale()) {
+          void reader.cancel().catch(() => {})
+          break
+        }
+        const { value, done } = await reader.read()
+        if (done) break
+        if (!value || value.byteLength === 0) continue
+
+        let merged: Uint8Array
+        if (carry.byteLength > 0) {
+          merged = new Uint8Array(carry.byteLength + value.byteLength)
+          merged.set(carry, 0)
+          merged.set(value, carry.byteLength)
+        } else {
+          merged = value
+        }
+        const usableBytes = merged.byteLength - (merged.byteLength % 4)
+        carry = merged.slice(usableBytes)
+        if (usableBytes < 4) continue
+
+        const aligned = merged.buffer.slice(merged.byteOffset, merged.byteOffset + usableBytes) as ArrayBuffer
+        const f32 = new Float32Array(aligned)
+        if (f32.length === 0) continue
+
+        const buf = ctx.createBuffer(1, f32.length, sampleRate)
+        buf.copyToChannel(f32, 0)
+        const node = ctx.createBufferSource()
+        node.buffer = buf
+        node.connect(gain)
+        activeStreamSources.add(node)
+
+        const now = ctx.currentTime
+        if (!startedAny) {
+          startedAny = true
+          diag.started++
+          diag.lastError = ''
+          diag.lastLatencyMs = Math.round(performance.now() - t0)
+          nextStart = now + 0.025
+          tick()
+        } else if (nextStart < now) {
+          nextStart = now + 0.01
+        }
+        const startAt = nextStart
+        nextStart = startAt + buf.duration
+        lastEndWait = new Promise<void>((resolveEnded) => {
+          node.onended = () => {
+            activeStreamSources.delete(node)
+            try { node.disconnect() } catch { /* noop */ }
+            resolveEnded()
+          }
+        })
+        node.start(startAt)
+      }
+
+      if (!startedAny) return false
+      if (!isStale()) await lastEndWait
+      try { gain.disconnect(); limiter.disconnect(); analyser.disconnect() } catch { /* noop */ }
+      return true
+    } catch {
+      if (isStale()) return true
+      return false
+    } finally {
+      cancelAnimationFrame(raf)
+      inFlightAborts.delete(ac)
+      outLevel = 0.12
+    }
   }
 
   async function pump(): Promise<void> {
@@ -663,6 +844,16 @@ export function createSpeaker(opts: SpeakerOptions = {}): Speaker {
     if (cancelled) return
     setSpeaking(item.text)
     try {
+      if (useLocalGapiringStream(item.lang)) {
+        const streamed = await streamAndPlayUzbek(item.text)
+        if (streamed || isStale()) return
+        // Fall back seamlessly to buffered /tts if streaming endpoint failed.
+        const fallbackUrl = await fetchCloudAudio(item.text).catch(() => null)
+        if (fallbackUrl && !isStale()) {
+          await playUrl(fallbackUrl, item.text)
+          return
+        }
+      }
       const url = item.audio ? await item.audio : null
       if (cancelled) return
       // A failed generation is not a failed turn — drop to the system voice.

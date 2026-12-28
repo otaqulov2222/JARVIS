@@ -53,6 +53,8 @@ import { ApprovalEngine } from './ai/approval-engine.mjs'
 import { collectConfigSecrets } from './ai/provider-config.mjs'
 import { loadLanguageConfig, toPublicLanguageConfig } from './language/language-profile.mjs'
 import { SpeechService } from './speech/speech-service.mjs'
+import { checkGigaamAvailability } from './speech/gigaam-stt.mjs'
+import { listTelegramContactsMtproto } from './telegram/telegram-mtproto.mjs'
 import {
   deleteHumanRecording,
   listHumanRecordings,
@@ -1162,29 +1164,58 @@ const handleRequest = async (req, res) => {
       if (!res.writableEnded) ac.abort()
     }
     req.on('close', onClose)
-    res.writeHead(200, {
-      ...cors,
-      'content-type': 'application/octet-stream',
-      'cache-control': 'no-cache',
-      'x-jarvis-tts-provider': 'gapiring-edge-v2',
-      'x-jarvis-tts-streaming': 'worker-chunked-pcm',
-      'x-jarvis-sample-rate': '24000',
-      'x-jarvis-sample-format': 'f32le',
-    })
     try {
-      for await (const f32 of speechService.localTts.synthesizeStream(text, {
+      const prepared = await speechService.prepareStreamSpeech({
+        text,
         voice,
         role,
         manner,
         pace,
         signal: ac.signal,
-      })) {
+      })
+      if (prepared.cached) {
+        res.writeHead(200, {
+          ...cors,
+          'content-type': prepared.contentType,
+          'cache-control': 'no-cache',
+          'x-jarvis-tts-provider': prepared.provider,
+          'x-jarvis-tts-voice': prepared.voice,
+          'x-jarvis-tts-streaming': 'cached-wav',
+          'x-jarvis-tts-cached': '1',
+          'x-jarvis-tts-latency-ms': '0',
+        })
+        return res.end(prepared.buffer)
+      }
+      res.writeHead(200, {
+        ...cors,
+        'content-type': 'application/octet-stream',
+        'cache-control': 'no-cache',
+        'x-jarvis-tts-provider': prepared.provider,
+        'x-jarvis-tts-voice': prepared.voice,
+        'x-jarvis-tts-streaming': 'worker-chunked-pcm',
+        'x-jarvis-tts-cached': '0',
+        'x-jarvis-sample-rate': '24000',
+        'x-jarvis-sample-format': 'f32le',
+      })
+      res.flushHeaders?.()
+      const t0 = Date.now()
+      let firstChunkMs = -1
+      for await (const f32 of prepared.stream) {
         if (ac.signal.aborted) break
+        if (firstChunkMs < 0) firstChunkMs = Date.now() - t0
         res.write(Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength))
       }
+      speechService.metrics.ttsSuccesses++
+      speechService.metrics.lastTtsLatencyMs = firstChunkMs >= 0 ? firstChunkMs : Date.now() - t0
+      speechService.metrics.lastTtsError = null
       if (!res.writableEnded) res.end()
     } catch (err) {
-      if (!res.writableEnded) res.end()
+      if (!res.headersSent) {
+        res.writeHead(ac.signal.aborted || err?.code === 'cancelled' ? 499 : 422, cors)
+        res.end(String(err?.message ?? err))
+      } else if (!res.writableEnded) {
+        res.end()
+      }
     } finally {
       req.off('close', onClose)
     }
@@ -1440,14 +1471,41 @@ console.log(
 console.log(`[jarvis] model ${MODEL} · effort ${EFFORT}`)
 const aiConfig = loadProviderConfig(process.env)
 const languageConfig = loadLanguageConfig(process.env)
+// Auto-select locally installed GigaAM-Multilingual-v2 (proven 13.7% WER / ~493ms warm vs 66.7% Groq / 59.0% Whisper-small)
+// while keeping loadLanguageConfig({}) defaults untouched for unit tests and honoring explicit env overrides.
+const explicitSttProvider = String(process.env.JARVIS_STT_PROVIDER ?? '').trim().toLowerCase()
+const explicitGigaamFlag = String(process.env.JARVIS_GIGAAM_ENABLED ?? '').trim().toLowerCase()
+const gigaamAvailability = checkGigaamAvailability()
+const autoEnableGigaam =
+  gigaamAvailability.ready &&
+  explicitSttProvider !== 'whisper' &&
+  explicitSttProvider !== 'groq' &&
+  explicitGigaamFlag !== 'false'
+const serverLanguageConfig = autoEnableGigaam
+  ? {
+      ...languageConfig,
+      stt: {
+        ...languageConfig.stt,
+        provider: 'gigaam',
+        gigaamEnabled: true,
+        gigaamShadowMode: false,
+      },
+    }
+  : languageConfig
+const PREFERRED_WHISPER_DIR =
+  process.env.JARVIS_WHISPER_MODEL_DIR ||
+  (existsSync(join(homedir(), '.jarvis', 'models', 'whisper-small-uzbek', 'model.safetensors'))
+    ? join(homedir(), '.jarvis', 'models', 'whisper-small-uzbek')
+    : join(homedir(), '.jarvis', 'models', 'whisper-base-uzbek'))
 const speechService = new SpeechService({
-  languageConfig,
+  languageConfig: serverLanguageConfig,
   projectRoot: PROJECT_ROOT,
   groqApiKey: aiConfig.providers.groq?.apiKey ?? null,
   elevenlabsApiKey: elevenKey(),
+  whisperModelDir: PREFERRED_WHISPER_DIR,
 })
 console.log(
-  `[jarvis] language default=${languageConfig.defaultLanguage} output=${languageConfig.outputLanguage} switch=${languageConfig.allowLanguageSwitch}`,
+  `[jarvis] language default=${serverLanguageConfig.defaultLanguage} output=${serverLanguageConfig.outputLanguage} switch=${serverLanguageConfig.allowLanguageSwitch} stt=${speechService.getStatus().stt.provider}`,
 )
 const aiRegistry = new ProviderRegistry()
 const aiHealth = new ProviderHealthMonitor({
@@ -1522,7 +1580,7 @@ const buildUnifiedHealth = () => {
       stt: speech.stt.provider,
       elevenlabsConfigured: eleven,
     },
-    language: toPublicLanguageConfig(languageConfig),
+    language: toPublicLanguageConfig(serverLanguageConfig),
     speech,
     brain,
     providers: providersSnapshot,
@@ -1536,6 +1594,35 @@ const initialProviders = aiRouter.getStatusSnapshot()
 console.log(`[jarvis] AI providers: ${initialProviders.message}`)
 // Best-effort non-blocking probe for enabled providers (e.g. Ollama Local if enabled).
 void aiRouter.probeAll().catch(() => {})
+// Pre-warm local Gapiring Edge v2 worker & cache common Uzbek short replies so first response speaks instantly.
+void speechService.prewarmTts().then((r) => {
+  if (r?.warmed) {
+    console.log(`[jarvis] TTS pre-warmed (loadMs=${r.loadMs ?? 0}, cached=${r.cached})`)
+  }
+}).catch(() => {})
+// Pre-warm read-only Telegram MTProto contact list cache so voice contact matching takes 0 ms!
+void listTelegramContactsMtproto().then((list) => {
+  if (list.length > 0) console.log(`[jarvis] Telegram contacts cache warmed (${list.length})`)
+}).catch(() => {})
+// Pre-warm primary local STT worker so Push-to-Talk runs at ~450-550ms warm latency (zero cold load delay).
+const bootStt = speechService.getStatus().stt
+if (bootStt.gigaam?.activeAsProduction) {
+  console.log('[jarvis] STT warming ai-sage/GigaAM-Multilingual-v2 (first boot ~43s, then ~0.5s/command)...')
+  void speechService.gigaamStt.ensureStarted({ timeoutMs: 90_000 }).then((r) => {
+    console.log(`[jarvis] STT pre-warmed (${r?.model ?? 'ai-sage/GigaAM-Multilingual-v2'}, loadMs=${r?.loadMs ?? 0})`)
+  }).catch((err) => {
+    console.warn(`[jarvis] GigaAM pre-warm failed (${err?.message ?? err}); warming local Whisper fallback...`)
+    if (bootStt.localWorker?.ready) {
+      void speechService.localStt.ensureStarted().then((r) => {
+        console.log(`[jarvis] STT fallback pre-warmed (${r?.model ?? 'local-whisper'}, loadMs=${r?.loadMs ?? 0})`)
+      }).catch(() => {})
+    }
+  })
+} else if (bootStt.localWorker?.ready) {
+  void speechService.localStt.ensureStarted().then((r) => {
+    console.log(`[jarvis] STT pre-warmed (${r?.model ?? 'local-whisper'}, loadMs=${r?.loadMs ?? 0})`)
+  }).catch(() => {})
+}
 console.log(
   `[jarvis] MCP servers from config: ${Object.keys(MCP_SERVERS).join(', ') || 'none'}` +
     (ACCOUNT_CONNECTORS ? ' · account connectors ON' : ' · account connectors off'),

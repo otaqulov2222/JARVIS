@@ -5,7 +5,7 @@ import { Boot } from './ui/Boot'
 import { Ignition } from './ui/Ignition'
 import { Diagnostics } from './ui/Diagnostics'
 import { useStore } from './store'
-import { startVoice, type Voice } from './lib/voice'
+import { startPttCapture, startVoice, type PttCapture, type Voice } from './lib/voice'
 import { createSpeaker, cycleVoice, currentVoiceName, stopAllSpeaking } from './lib/tts'
 import * as sfx from './lib/sfx'
 import * as music from './lib/music'
@@ -88,6 +88,8 @@ export default function App() {
   const history = useRef<Msg[]>([])
   const speaker = useRef<ReturnType<typeof createSpeaker> | null>(null)
   const voice = useRef<Voice | null>(null)
+  const pttRef = useRef<PttCapture | null>(null)
+  const spaceHoldingRef = useRef(false)
   const sttAbort = useRef<AbortController | null>(null)
   const [micSnap, setMicSnap] = useState<VoiceSessionSnapshot>(() => voiceSession.getSnapshot())
   const [diagOpen, setDiagOpen] = useState(false)
@@ -141,7 +143,7 @@ export default function App() {
 
   // -- one turn -------------------------------------------------------------
 
-  const respond = async (said: string): Promise<void> => {
+  const respond = async (said: string, sourceOverride?: 'voice' | 'text'): Promise<void> => {
     const mine = ++turn.current
     const stale = () => mine !== turn.current
 
@@ -167,7 +169,7 @@ export default function App() {
       rawTranscript: said,
       timestamp: Date.now(),
       status: 'requested',
-      source: voiceSession.isActive() ? 'voice' : 'text',
+      source: sourceOverride ?? (voiceSession.isActive() ? 'voice' : 'text'),
     })
     s.setPhase('thinking')
     voiceSession.setState('THINKING', said.slice(0, 40))
@@ -463,25 +465,39 @@ export default function App() {
     store.getState().setPhase('listening')
   }
 
-  const onUtterance = (text: string) => {
+  const onUtterance = (text: string, fromPtt = false) => {
     const phase = store.getState().phase
     if (phase === 'offline' || phase === 'boot') return
-    if (phase === 'dormant' && !voiceSession.isActive()) return
+    // Push-to-Talk ALWAYS releases the mic before Whisper responds, so
+    // `voiceSession.isActive()` is intentionally false by the time the transcript
+    // arrives — NEVER drop explicit owner PTT utterances!
+    if (!fromPtt && phase === 'dormant' && !voiceSession.isActive()) return
 
-    // Only bare "JARVIS" without greeting re-listens silently.
-    if (BARE_NAME.test(text)) {
+    const trimmed = text.trim()
+    if (!trimmed) return
+
+    // Only bare "JARVIS" without greeting re-listens silently in hands-free mode.
+    if (BARE_NAME.test(trimmed)) {
+      if (fromPtt) {
+        void respond(trimmed, 'voice')
+        return
+      }
       if (voiceSession.isActive()) voiceSession.setState('LISTENING')
       listen(AWAIT_SPEECH_MS)
       return
     }
-    const said = text.replace(LEADING_NAME, '').trim()
+    const said = trimmed.replace(LEADING_NAME, '').trim()
     if (!said) {
+      if (fromPtt) {
+        void respond(trimmed, 'voice')
+        return
+      }
       if (voiceSession.isActive()) voiceSession.setState('LISTENING')
       listen(AWAIT_SPEECH_MS)
       return
     }
 
-    void respond(said)
+    void respond(said, fromPtt ? 'voice' : undefined)
   }
 
   const submitText = (raw: string) => {
@@ -839,8 +855,62 @@ export default function App() {
           sttAbort.current.abort()
           sttAbort.current = null
         }
+        pttRef.current?.cancel()
+        pttRef.current = null
         voice.current?.stop()
         voice.current = null
+      },
+      onStartHoldToTalk: async (deviceId, gen) => {
+        if (voice.current) {
+          voice.current.stop()
+          voice.current = null
+        }
+        if (pttRef.current) {
+          pttRef.current.cancel()
+          pttRef.current = null
+        }
+        if (sttAbort.current) sttAbort.current.abort()
+        sttAbort.current = new AbortController()
+        store.getState().setError(null)
+        store.getState().setPhase('listening')
+        pttRef.current = await startPttCapture({
+          deviceId,
+          signal: sttAbort.current.signal,
+          onPartial,
+          onTranscribing: () => {
+            if (gen !== voiceSession.getSessionGen()) return
+            store.getState().setPhase('thinking')
+            voiceSession.setState('TRANSCRIBING', undefined, gen)
+          },
+          onTranscriptRejected: (uzMessage) => {
+            store.getState().setError(uzMessage)
+            if (store.getState().phase === 'listening' || store.getState().phase === 'thinking') {
+              store.getState().setPhase('dormant')
+            }
+          },
+          onUtterance: (text) => {
+            onUtterance(text, true)
+          },
+          onError: (msg) => {
+            onVoiceError(msg)
+            if (store.getState().phase === 'listening' || store.getState().phase === 'thinking') {
+              store.getState().setPhase('dormant')
+            }
+          },
+        })
+      },
+      onEndHoldToTalk: async () => {
+        const cap = pttRef.current
+        pttRef.current = null
+        if (cap) await cap.stopAndSubmit()
+        // Never leave UI stuck in 'listening' after an ultra-short tap (< 200 ms) or empty release.
+        if (store.getState().phase === 'listening') {
+          store.getState().setPhase('dormant')
+        }
+      },
+      onCancelHoldToTalk: () => {
+        pttRef.current?.cancel()
+        pttRef.current = null
       },
       onCancelActiveWork: () => {
         clearIdle()
@@ -857,8 +927,12 @@ export default function App() {
         }
       },
       onStatus: (msg, isError) => {
-        if (isError) store.getState().setError(msg)
-        else {
+        if (isError) {
+          store.getState().setError(msg)
+          if (store.getState().phase === 'listening') {
+            store.getState().setPhase('dormant')
+          }
+        } else {
           store.getState().setError(null)
           store.getState().setCaption(msg)
         }
@@ -928,8 +1002,9 @@ export default function App() {
     pump()
 
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      const el = e.target as HTMLElement | null
+      const tag = el?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return
 
       // V auditions the next British voice installed on this machine. Which
       // ones exist varies per Mac, so hearing them beats trusting a ranking.
@@ -1031,16 +1106,33 @@ export default function App() {
       } else if (phase === 'boot') {
         /* ignore — the boot sequence owns the phase until it finishes */
       } else {
-        void voiceSession.toggleSession()
+        spaceHoldingRef.current = true
+        silence()
+        void voiceSession.startHoldToTalk()
       }
     }
+    const onKeyUp = (e: globalThis.KeyboardEvent) => {
+      if (e.code !== 'Space' || !spaceHoldingRef.current) return
+      spaceHoldingRef.current = false
+      void voiceSession.endHoldToTalk()
+    }
+    const onBlur = () => {
+      if (!spaceHoldingRef.current && !pttRef.current) return
+      spaceHoldingRef.current = false
+      void voiceSession.endHoldToTalk()
+    }
     window.addEventListener('keydown', onKey)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
 
     return () => {
       cancelAnimationFrame(raf)
       window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
       clearIdle()
       if (voicePoll.current) clearInterval(voicePoll.current)
+      pttRef.current?.cancel()
       voice.current?.stop()
       speaker.current?.cancel()
       // The camera must not outlive the page that turned it on.
@@ -1062,6 +1154,23 @@ export default function App() {
     }
     if (p === 'boot') return
     void voiceSession.toggleSession()
+  }
+
+  const handlePttStart = () => {
+    const p = store.getState().phase
+    if (p === 'offline') {
+      void powerOn()
+      return
+    }
+    if (p === 'boot') return
+    // Immediately silence JARVIS while user holds mic so echo never pollutes capture.
+    silence()
+    void voiceSession.startHoldToTalk()
+  }
+
+  const handlePttEnd = () => {
+    spaceHoldingRef.current = false
+    void voiceSession.endHoldToTalk()
   }
 
   // Stops ONLY TTS playback via singleton AudioPlaybackManager (does NOT cancel active tasks or mic!).
@@ -1117,6 +1226,8 @@ export default function App() {
         onResetSession={resetChat}
         onApproval={handleApprove}
         onPushToTalk={handlePushToTalk}
+        onPttStart={handlePttStart}
+        onPttEnd={handlePttEnd}
         onStopSpeaking={handleStopSpeaking}
         onStopTask={handleStopTask}
         onToggleDiagnostics={() => setDiagOpen((o) => !o)}

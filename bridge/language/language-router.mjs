@@ -154,6 +154,10 @@ export function detectMultilingualIntent(text) {
   ) {
     return 'media_control'
   }
+  // Historical "On This Day" query ("bugun qanday kun sifatida tarixga kirgan", "tarixda qanday kun sifatida qolgan?", "tarixda bugun", "on this day")
+  if (/(?:tarixga\s+kir\w*|tarixga\s+kr\w*|tarixda\s+(?:bugun|qol\w*|qanday\s+kun\w*|nima\w*\s+(?:bo['ʼʻ’`]?lgan|yuz\s+bergan|sodir)|yuz\s+bergan)|kun\s+sifatida\s+(?:qol\w*|kir\w*|muhrlan\w*)|bugun\s+tarixda|on\s+this\s+day|today\s+in\s+history|в\s+этот\s+день\s+в\s+истории|история\s+сегодняшнего\s+дня|тарихда\s+(?:бугун|қол\w*|қандай\s+кун\w*|нима\w*))/i.test(both)) {
+    return 'on_this_day_query'
+  }
   // Real-time local clock / date query (BEFORE stop_speaking so "soat nechi boldi" NEVER triggers "To'xtatdim."!)
   // Exclude general advice questions like "soat nechida uxlash kerak?"!
   const isAdviceAboutTime = /(?:soat\s+nech(?:i|chi|a)da\s+\p{L}+.*(?:kerak|yaxshi|mumkin|bo['ʼʻ’`]?ladi)|qachon\s+uxlash)/iu.test(both)
@@ -177,9 +181,9 @@ export function detectMultilingualIntent(text) {
   // Separate bare wake-word ("Jarvis", "Hey Jarvis", "Жарвис") from real greetings ("Salom", "Assalomu alaykum")
   // so repeated wake calls do NOT reply with a full greeting every time.
   const strippedWake = lower
-    .replace(/\b(hey|ok|okay|yo|хей|эй|jarvis|jarviz|jarvys|jervis|жарвис|жарвиз)\b/gi, '')
+    .replace(/\b(hey|ok|okay|yo|хей|эй|jar\s+vis|jarvis|jarviz|jarvys|jervis|javis|djarvis|jarbis|charlis|жарвис|жарвиз|джарвис)\b/gi, '')
     .replace(/[\s,.!?'"`ʻʼ’\-]+/g, '')
-  if (strippedWake.length === 0 && /(jarvis|jarviz|jarvys|jervis|жарвис|жарвиз)/i.test(both) && !/(salom|assalomu|hello|hi|привет|салом|ассалому)/i.test(both)) {
+  if (strippedWake.length === 0 && /(jar\s+vis|jarvis|jarviz|jarvys|jervis|javis|djarvis|jarbis|charlis|жарвис|жарвиз|джарвис)/i.test(both) && !/(salom|assalomu|hello|hi|привет|салом|ассалому)/i.test(both)) {
     return 'wake_word'
   }
   // Wellbeing / small-talk ("Qalaysan?", "Qandaysiz?", "Ishlar qalay?") — zero LLM typo risk ("Yaximan"!)
@@ -187,14 +191,16 @@ export function detectMultilingualIntent(text) {
     return 'wellbeing'
   }
   // Recognize pure greetings as 'greeting' rather than arbitrary tasks.
+  // Include common Whisper-Uzbek acoustic variants of "Jarvis" ONLY inside a pure greeting
+  // (so football phrases like "Milan derbisi" are NEVER hijacked!).
   const strippedGreeting = lower
-    .replace(/\b(assalomu\s+alaykum|assalomu\s+aleykum|salom|hey|hi|hello|jarvis|jarviz|жарвис|салом|ассалому\s+алайкум)\b/gi, '')
+    .replace(/\b(assalomu\s+alaykum|assalomu\s+aleykum|salom|hey|hi|hello|jar\s+vis|jarvis|jarviz|javis|djarvis|jarbis|charlis|derbisi|жарвис|джарвис|салом|ассалому\s+алайкум)\b/gi, '')
     .replace(/[\s,.!?'"`ʻ’\-]+/g, '')
-  if (strippedGreeting.length === 0 && /(assalomu|salom|hey|hi|hello|jarvis|жарвис|салом)/i.test(both)) {
+  if (strippedGreeting.length === 0 && /(assalomu|salom|hey|hi|hello|jarvis|жарвис|джарвис|салом)/i.test(both)) {
     return 'greeting'
   }
-  // Capability / self-description / owner questions (spelling-tolerant Uzbek + RU + EN) — NEVER trigger computer tools!
-  if (/(n[i]?m[ae]?l[ae]r?\s+qil[ae]?\s*ol[ae]s[ae]n|n[i]?m[ae]?l[ae]r?\s+qila\s*olish\w*|nima\s+qil[ae]?\s*ol[ae]s[ae]n|qanday\s+imkoniyat|imkoniyatlaring|nimalarni\s+bilasan|sen\s+kimsan|o'zing\s+haqingda|egang\s+kim|egasi\s+kim|dasturching\s+kim|seni\s+kim\s+yarat|men\s+kimman|mening\s+ismim\s+kim|what\s+can\s+you\s+do|your\s+capabilities|who\s+are\s+you|who\s+(?:is\s+your\s+)?owner|who\s+owns\s+you|who\s+created\s+you|who\s+made\s+you|кто\s+ты|кто\s+твой\s+владелец|кто\s+тебя\s+создал|что\s+ты\s+умеешь|какие\s+возможности)/i.test(both)) {
+  // Capability / self-description / owner questions (spelling-tolerant & colloquial Uzbek + RU + EN) — NEVER trigger computer tools or web search!
+  if (/(n[i]?m[ae]?l[ae]r?\s+qil[ae]?\s*ol[ae]s[ae]n|n[i]?m[ae]?l[ae]r?\s+qila\s*olish\w*|nima\s+qil[ae]?\s*ol[ae]s[ae]n|qanday\s+imkoniyat|imkoniyatlaring|nimalarni\s+bilasan|s[ae]n\s+kimsan|o'zing\s+haqingda|egang\s+kim|egasi\s+kim|s[ae]n(?:i|ing)?\s+eg(?:a|ang|asi)\s+kim|dasturching\s+kim|yaratuvching\s+kim|s[ae]n(?:i|ing)?\s+(?:dasturchi|yaratuvchi)\w*\s+kim|s[ae]n(?:i|ga|dan)?\s+kim\s+(?:yarat|yasad|tuzd|qurd)|kim\s+s[ae]n(?:i)?\s+(?:yarat|yasad|tuzd|qurd)|m[ae]n\s+kimman|m[ae]n(?:i|ing)?\s+ismim\s+kim|what\s+can\s+you\s+do|your\s+capabilities|who\s+are\s+you|who\s+(?:is\s+your\s+)?owner|who\s+owns\s+you|who\s+created\s+you|who\s+made\s+you|кто\s+ты|кто\s+твой\s+владелец|кто\s+тебя\s+создал|что\s+ты\s+умеешь|какие\s+возможности)/i.test(both)) {
     return 'capability_query'
   }
   // Natural thanks / polite acknowledgement
@@ -285,6 +291,12 @@ export function detectMultilingualIntent(text) {
     /(?:telegram\w*|телеграм\w*|odam|kishi|kim|xabar|message|yozmadimi|yozdimi|yozibdimi|yozganlar|o['ʼʻ’`]?qilmagan)/i.test(both)
   ) {
     return 'telegram_inbox_check'
+  }
+  // Telegram voice / video call intent ("saydirasulov kontaktiga video qongiroq qil", "Kozim aka sherikga qo'ng'iroq qil", "позвони по видео ...")
+  const hasCallNounOrVerb = /(?:video\s*(?:qo['ʼʻ’`]?ng['ʼʻ’`]?iroq|qong['ʼʻ’`]?iroq|call|aloqa)|ovozli\s*(?:qo['ʼʻ’`]?ng['ʼʻ’`]?iroq|qong['ʼʻ’`]?iroq|call)|audio\s*(?:qo['ʼʻ’`]?ng['ʼʻ’`]?iroq|qong['ʼʻ’`]?iroq|call)|(?:qo['ʼʻ’`]?ng['ʼʻ’`]?iroq|qong['ʼʻ’`]?iroq)\s+(?:qil\w*|boshla\w*|yubor\w*|och\w*|ber\w*)|видео\s*(?:звон\w*|қўнғироқ\w*)|(?:^|[^\p{L}])позвони(?:ть)?(?=$|[^\p{L}])|video\s*call)/iu.test(both)
+  const isIncomingCallQuestion = /(?:qo['ʼʻ’`]?ng['ʼʻ’`]?iroq\s+(?:keldimi|kelmadimi|bo['ʼʻ’`]?ldimi)|kim\s+qo['ʼʻ’`]?ng['ʼʻ’`]?iroq|кто\s+звонил)/i.test(both)
+  if (hasCallNounOrVerb && !isIncomingCallQuestion && !/(deb\s+yoz|deb\s+yubor|tahrir\w*|o['ʼʻ’`]?chir\w*)/i.test(both)) {
+    return 'telegram_call_query'
   }
   // Open a Telegram chat / channel / Saved Messages ("saralangan xabarlar kanali och", "saqlangan xabarlarni och", "qolda qidirib tanla")
   const hasOpenChatVerb = /(?:^|[^\p{L}])(och\w*|qidirib\s+(?:tanla|och)|o['ʼʻ’`]?zing\s+(?:qidir|och|top)|tanla\w*|открой|open)(?=$|[^\p{L}])/iu.test(both)

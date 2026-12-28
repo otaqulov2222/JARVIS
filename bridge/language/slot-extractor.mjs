@@ -30,8 +30,9 @@ export function extractBareRecipientReply(text) {
   if (REFERENTIAL_RECIPIENT_RE.test(raw) && raw.split(/\s+/).length <= 4) {
     return { useLastRecipient: true }
   }
-  // Reject obvious unrelated commands/questions so we never hijack a new topic.
-  if (/\b(ram|cpu|xotira|memory|ob-havo|weather|nima|nimalar|qanday|qancha|necha|och\b|yarat|top\b|fayl|loyiha|salom\s+jarvis|kim\b|kimsan|rahmat)\b/i.test(lower)) {
+  // Reject obvious unrelated commands/questions OR full new send/edit/delete directives
+  // so a fresh command like "saidrasulov kontaktiga alo deb yoz" is NEVER stuffed into `contact`!
+  if (/\b(ram|cpu|xotira|memory|ob-havo|weather|nima|nimalar|qanday|qancha|necha|och\b|yarat|top\b|fayl|loyiha|salom\s+jarvis|kim\b|kimsan|rahmat|deb\s+yoz|deb\s+yubor|deb\s+jo['’`ʻ]?nat|yubor\b|yoz\b|jo['’`ʻ]?nat\b|tahrirla\b|o['’`ʻ]?chir\b)\b/i.test(lower)) {
     return null
   }
   let cleaned = raw
@@ -115,7 +116,17 @@ export function extractParameters(text, resolvedEntities = []) {
   if (telegramContext) {
     // 1. Split directive header vs exact colon-delimited message body FIRST so
     //    words inside the message (like "Telegram orqali") can NEVER pollute contact extraction!
+    //    Normalize Turkish dotless `ı` / `ş` / `ç` / `ğ` emitted by Whisper ONLY in headerText
+    //    (so "saydırasuluk" never truncates to "sayd" while preserving exact message text!).
     let headerText = s
+      .replace(/ı/g, 'i')
+      .replace(/İ/g, 'I')
+      .replace(/ş/g, 'sh')
+      .replace(/Ş/g, 'Sh')
+      .replace(/ç/g, 'ch')
+      .replace(/Ç/g, 'Ch')
+      .replace(/ğ/g, "g'")
+      .replace(/Ğ/g, "G'")
     let colonMessage = ''
     const directiveColon = /^(.{3,160}?(?:quyidagi\s+xabarni\s+yubor|quyidagi\s+xabarni\s+yoz|xabarni\s+yubor|xabarni\s+yoz|xabar\s+yubor|xabar\s+yoz|yubor|yoz|jo['’`ʻ]?nat|send|write|message|ёз|юбор|хабар\s+юбор|хабар\s+ёз))\s*:\s*([\s\S]+)$/i.exec(s)
     if (directiveColon) {
@@ -145,11 +156,11 @@ export function extractParameters(text, resolvedEntities = []) {
       'men', 'sen', 'biz', 'siz', 'ular', 'mening', 'sening', 'uning', 'bizning', 'sizning', 'ozim', "o'zim", 'birov', 'hamma', 'barcha',
     ])
 
-    const tgKontaktVerbMsg = /^(.{2,100}?)\s+(?:kontaktiga|kontaktinga|контактга|контактыга)\s+(?:xabar\s+)?(?:yoz|yubor|jo['’`ʻ]?nat|ёз|юбор)\s+["“'‘]?(.+?)["”'’]?\s+(?:deb|деб)[.!?]*$/i.exec(headerText)
-    const tgKontaktMsgDeb = /^(.{2,100}?)\s+(?:kontaktiga|kontaktinga|контактга|контактыга)\s+["“'‘]?(.+?)["”'’]?\s+(?:deb|деб)\s+(?:yoz|yubor|jo['’`ʻ]?nat|ёз|юбор)[.!?]*$/i.exec(headerText)
-    const tgKontaktColon = /^(.{2,100}?)\s+(?:kontaktiga|kontaktinga|контактга|контактыга)\s+(?:xabar\s+)?(?:yoz|yubor|jo['’`ʻ]?nat|ёз|юбор)\s*$/i.exec(headerText)
+    const tgKontaktVerbMsg = /^(.{2,100}?)\s+(?:k[ao]ntaktig[ae]|kontaktinga|kontakten|контактга|контактыга|контактига|контактен|контактин)\s+(?:xabar\s+)?(?:yoz|yubor|jo['’`ʻ]?nat|ёз|юбор)\s+["“'‘]?(.+?)["”'’]?\s+(?:deb|деб)[.!?]*$/i.exec(headerText)
+    const tgKontaktMsgDeb = /^(.{2,100}?)\s+(?:k[ao]ntaktig[ae]|kontaktinga|kontakten|контактга|контактыга|контактига|контактен|контактин)\s+["“'‘]?(.+?)["”'’]?\s+(?:deb\s+yoz|deviyoz|debyoz|dib\s*yoz|debyubor|deb\s+yubor|deb\s+jo['’`ʻ]?nat|деб\s+ёз|деб\s+юбор|дебёз|дибос|дебос|дибоз|дебоз|(?:deb|деб)\s+(?:yoz|yubor|jo['’`ʻ]?nat|ёз|юбор))[.!?]*$/i.exec(headerText)
+    const tgKontaktColon = /^(.{2,100}?)\s+(?:k[ao]ntaktig[ae]|kontaktinga|kontakten|контактга|контактыга|контактига|контактен|контактин)\s+(?:(?:xabar\s+)?(?:yoz|yubor|jo['’`ʻ]?nat|ёз|юбор)|дибос|дебос|дибоз|дебоз|дебёз)[.!?]*$/i.exec(headerText)
     const tgQuoted = /(?:^|[\s,])([A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ][A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ'’`ʻ-]*(?:\s+[A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ'’`ʻ-]+){0,3})(?:ga|'ga|га)\s+["“'‘]([^"”'’]{1,300})["”'’]\s*(?:deb|деб)?\s*(?:yoz|yubor|jo['’`ʻ]?nat|ёз|юбор)/i.exec(headerText)
-    const tgDeb = /(?:^|[\s,])([A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ][A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ'’`ʻ-]*(?:\s+[A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ'’`ʻ-]+){0,3})(?:ga|'ga|га)\s+(.{1,240}?)\s+(?:deb|деб)\s+(?:yoz|yubor|jo['’`ʻ]?nat|ёз|юбор)/i.exec(headerText)
+    const tgDeb = /(?:^|[\s,])([A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ][A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ'’`ʻ-]*(?:\s+[A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ'’`ʻ-]+){0,3})(?:ga|'ga|га)\s+(.{1,240}?)\s+(?:deb\s+yoz|deviyoz|debyoz|dib\s*yoz|debyubor|deb\s+yubor|deb\s+jo['’`ʻ]?nat|деб\s+ёз|деб\s+юбор|дебёз|дибос|дебос|дибоз|дебоз|(?:deb|деб)\s+(?:yoz|yubor|jo['’`ʻ]?nat|ёз|юбор))/i.exec(headerText)
     const tgDirect = /(?:telegram\w*|телеграм\w*)\s+(?:(?:dasturi\w*|ilovasi\w*|orqali|орқали|app|desktop|ochib|och)\s+)*([A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ][A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ'’`ʻ-]*(?:\s+[A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ'’`ʻ-]+){0,3})(?:ga|'ga|га)\s+(?:xabar\s+|хабар\s+)?(?:yoz|yubor|ёз|юбор)(?:ing|gin)?(?=$|[\s.,!?:;-])\s*[:,-]?\s*(.+)?/i.exec(headerText)
 
     const cleanContactPrefix = (raw) => {

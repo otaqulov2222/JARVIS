@@ -22,8 +22,11 @@ import { extractWeatherCity } from '../web-weather.mjs'
 import { extractNewsTopic } from '../web-news.mjs'
 import { detectFootballLeague, detectFootballTeam } from '../web-football.mjs'
 import { parseCurrencyQuery } from '../web-currency.mjs'
+import { formatKnowledgeContextBlock, shouldAutoGroundQuery, daysUntilNewYear } from '../web-knowledge.mjs'
 import { extractTelegramChatOpenQuery } from '../windows/telegram-open-chat.mjs'
+import { extractTelegramCallRequest } from '../windows/telegram-call.mjs'
 import { formatTelegramInboxUz } from '../windows/telegram-inbox.mjs'
+import { listTelegramContactsMtproto } from '../telegram/telegram-mtproto.mjs'
 
 export const TASK_STATES = Object.freeze({
   CREATED: 'CREATED',
@@ -79,7 +82,7 @@ const TOOL_FREE_INTENTS = new Set([
  * Detect leaked textual tool-call markup (XML <tool_call>/<function=...> OR raw JSON tool payloads)
  * so internal tool invocations NEVER appear as plain assistant messages in the UI.
  */
-const INTERNAL_TOOL_NAME_RE = /\b(?:browser_close|browser_media_control|youtube_search_and_play|youtube_stop_playback|open_approved_url|telegram_send_message|telegram_delete_message|telegram_edit_message|telegram_prepare_message|gmail_read_inbox|gmail_read_message|gmail_send_email|gmail_mark_read|close_approved_app|open_approved_app|web_currency|web_speedtest|web_football|web_weather|web_news_search|create_and_open_document|win_[a-z_]+|workspace_[a-z_]+)\b/gi
+const INTERNAL_TOOL_NAME_RE = /\b(?:browser_close|browser_media_control|youtube_search_and_play|youtube_stop_playback|open_approved_url|telegram_send_message|telegram_delete_message|telegram_edit_message|telegram_prepare_message|telegram_call|gmail_read_inbox|gmail_read_message|gmail_send_email|gmail_mark_read|close_approved_app|open_approved_app|web_currency|web_speedtest|web_football|web_weather|web_news_search|create_and_open_document|win_[a-z_]+|workspace_[a-z_]+)\b/gi
 
 /** Strip internal tool names, PowerShell stack traces, temp .ps1 paths, COM exceptions, and raw JSON. */
 export function sanitizeUserFacingMessage(text = '') {
@@ -105,6 +108,8 @@ const SAFE_READONLY_RECOVERY_TOOLS = new Set([
   'web_currency',
   'web_speedtest',
   'web_news_search',
+  'web_on_this_day',
+  'web_search_knowledge',
   'gmail_read_inbox',
   'telegram_check_inbox',
   'system_info',
@@ -147,7 +152,7 @@ export function extractSafeReadOnlyToolCall(text = '') {
 export function detectTextualToolCallMarkup(text = '') {
   const s = String(text ?? '')
   if (/<\s*\/?\s*tool_call\b|<\s*function\s*=|<\s*parameter\s*=/i.test(s)) return true
-  if (/\{\s*"(?:tool|tool_name|function|name)"\s*:\s*"(?:system|shell|bash|cmd|powershell|telegram_send_message|telegram_delete_message|telegram_edit_message|telegram_prepare_message|gmail_read_inbox|gmail_read_message|gmail_send_email|gmail_mark_read|open_approved_app|close_approved_app|open_approved_url|browser_close|browser_media_control|youtube_search_and_play|youtube_stop_playback|web_currency|web_speedtest|web_football|web_weather|web_news_search|create_and_open_document|win_[a-z_]+|workspace_[a-z_]+|system_info)"/i.test(s)) {
+  if (/\{\s*"(?:tool|tool_name|function|name)"\s*:\s*"(?:system|shell|bash|cmd|powershell|telegram_send_message|telegram_delete_message|telegram_edit_message|telegram_prepare_message|telegram_call|gmail_read_inbox|gmail_read_message|gmail_send_email|gmail_mark_read|open_approved_app|close_approved_app|open_approved_url|browser_close|browser_media_control|youtube_search_and_play|youtube_stop_playback|web_currency|web_speedtest|web_football|web_weather|web_news_search|create_and_open_document|win_[a-z_]+|workspace_[a-z_]+|system_info)"/i.test(s)) {
     return true
   }
   if (/"cmd"\s*:\s*"[^"]*(?:taskkill|rm\s+-rf|del\s+\/|shutdown)/i.test(s)) {
@@ -213,6 +218,73 @@ export function detectIntent(text) {
   return detectMultilingualIntent(text)
 }
 
+function levenshteinDistance(a, b) {
+  const s = String(a ?? '').toLowerCase()
+  const t = String(b ?? '').toLowerCase()
+  const m = s.length
+  const n = t.length
+  if (!m) return n
+  if (!n) return m
+  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0))
+  for (let i = 0; i <= m; i++) dp[i][0] = i
+  for (let j = 0; j <= n; j++) dp[0][j] = j
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+    }
+  }
+  return dp[m][n]
+}
+
+const CYR_TO_LAT_MAP = {
+  а: 'a', б: 'b', в: 'v', г: 'g', ғ: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'j',
+  з: 'z', и: 'i', й: 'y', к: 'k', қ: 'q', л: 'l', м: 'm', н: 'n', о: 'o',
+  п: 'p', р: 'r', с: 's', т: 't', у: 'u', ў: 'o', ф: 'f', х: 'x', ҳ: 'h',
+  ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sh', ъ: '', ы: 'i', ь: '', э: 'e', ю: 'yu', я: 'ya',
+}
+
+function foldContactName(raw) {
+  let out = ''
+  for (const ch of String(raw ?? '').toLowerCase()) {
+    out += Object.prototype.hasOwnProperty.call(CYR_TO_LAT_MAP, ch) ? CYR_TO_LAT_MAP[ch] : ch
+  }
+  return out
+    .replace(/ı/g, 'i')
+    .replace(/ş/g, 'sh')
+    .replace(/ç/g, 'ch')
+    .replace(/ğ/g, 'g')
+    .replace(/[^a-z0-9]+/g, '')
+}
+
+export function matchKnownRecipientFuzzy(spoken, candidates = []) {
+  const q = foldContactName(spoken)
+  if (q.length < 7) return null
+  const scored = []
+  const seen = new Set()
+  for (const raw of candidates) {
+    const name = String(raw ?? '').trim()
+    if (!name) continue
+    const norm = foldContactName(name)
+    if (!norm || seen.has(norm) || norm.length < 7) continue
+    seen.add(norm)
+    const dist = levenshteinDistance(q, norm)
+    const maxLen = Math.max(q.length, norm.length)
+    const sim = 1 - dist / maxLen
+    // Tight guard for medium names (7..11 chars: dist<=2, sim>=0.80);
+    // slightly wider strictly-unique guard for long compound names (>=12 chars: dist<=3, sim>=0.75)
+    // so fast Uzbek STT merges like "Kosmika sherik" -> "Kozim aka SHERIK" resolve accurately!
+    const okMatch = maxLen >= 12 ? (dist <= 3 && sim >= 0.75) : (dist <= 2 && sim >= 0.8)
+    if (okMatch) scored.push({ name, dist, sim })
+  }
+  if (scored.length === 0) return null
+  if (scored.length === 1) return scored[0]
+  // Prefer a strictly unique closest match (lowest edit distance, no tie at the minimum).
+  scored.sort((a, b) => a.dist - b.dist || b.sim - a.sim)
+  if (scored[0].dist < scored[1].dist) return scored[0]
+  return null
+}
+
 export class AgentOrchestrator {
   constructor({
     router,
@@ -226,6 +298,7 @@ export class AgentOrchestrator {
     fastLocalRouting = true,
     maxSteps = 6,
     maxExecutionMs = 60_000,
+    telegramContactsLoader = listTelegramContactsMtproto,
   }) {
     this.router = router
     this.memory = memory
@@ -238,14 +311,62 @@ export class AgentOrchestrator {
     this.fastLocalRouting = Boolean(fastLocalRouting)
     this.maxSteps = maxSteps
     this.maxExecutionMs = maxExecutionMs
+    this.telegramContactsLoader = telegramContactsLoader
   }
 
-  async _executeTelegramSend({ contact, message, isGroupOrBulk = false, isSelfChat = false, notePrefix = '', onEvent, signal }) {
+  async _tryResolveFuzzyContact({ contact, signal }) {
+    if (foldContactName(contact).length < 7) return null
+    const lastVerified = this.memory.getLastVerifiedTelegramRecipient?.()
+    const memCandidates = lastVerified?.contact && !lastVerified.isSelfChat ? [lastVerified.contact] : []
+    const memHit = matchKnownRecipientFuzzy(contact, memCandidates)
+    if (memHit && memHit.name.toLowerCase() !== String(contact).toLowerCase()) return memHit
+    if (memHit) return null // Already matches verified recipient exactly.
+    if (typeof this.telegramContactsLoader !== 'function') return null
+    const tgContacts = await this.telegramContactsLoader({ signal }).catch(() => [])
+    const tgCandidates = []
+    for (const c of Array.isArray(tgContacts) ? tgContacts : []) {
+      if (typeof c === 'string') {
+        tgCandidates.push(c)
+      } else if (c && typeof c === 'object') {
+        if (c.name) tgCandidates.push(c.name)
+        if (c.username) tgCandidates.push(c.username)
+      }
+    }
+    const tgHit = matchKnownRecipientFuzzy(contact, tgCandidates)
+    if (tgHit && tgHit.name.toLowerCase() !== String(contact).toLowerCase()) return tgHit
+    return null
+  }
+
+  async _executeTelegramSend({
+    contact,
+    message,
+    isGroupOrBulk = false,
+    isSelfChat = false,
+    notePrefix = '',
+    _fgRetried = false,
+    _fuzzyTried = false,
+    onEvent,
+    signal,
+  }) {
+    let targetContact = contact
+    let prefix = notePrefix
+    // Fast pre-resolution against memory + cached real MTProto contact list (0 ms once warm!)
+    // so voice typos like "Said Rasulov" -> "saydirasulov" or "Kozimaga sherik" -> "Kozim aka SHERIK"
+    // succeed on the VERY FIRST Telegram Desktop search (2× faster, zero wasted typing!).
+    if (!isSelfChat && !isGroupOrBulk && !_fuzzyTried && !prefix && foldContactName(targetContact).length >= 7) {
+      const preHit = await this._tryResolveFuzzyContact({ contact: targetContact, signal })
+      if (preHit) {
+        prefix = preHit.dist > 0 ? `Ovozli nom aniqlashtirildi (${preHit.name}). ` : ''
+        targetContact = preHit.name
+        _fuzzyTried = true
+      }
+    }
+
     onEvent?.({ type: 'tool', name: 'telegram_send_message' })
     const outcome = await this.toolRegistry.execute(
       'telegram_send_message',
       {
-        contact,
+        contact: targetContact,
         message,
         isGroupOrBulk: Boolean(isGroupOrBulk),
         isSelfChat: Boolean(isSelfChat),
@@ -255,20 +376,20 @@ export class AgentOrchestrator {
     const d = outcome?.data ?? {}
     if (outcome?.verified) {
       this.memory.setLastVerifiedTelegramRecipient?.({
-        contact,
+        contact: targetContact,
         isSelfChat: Boolean(isSelfChat),
         verified: true,
         deliveryStatus: 'DELIVERED_VERIFIED',
       })
       this.memory.setLastSentTelegramMessage?.({
-        contact,
+        contact: targetContact,
         isSelfChat: Boolean(isSelfChat),
         message,
         messageType: /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/u.test(message) ? 'emoji' : 'text',
         verified: true,
       })
       return {
-        text: `${notePrefix}Telegram orqali ${contact}ga "${message}" xabari yuborildi va tasdiqlandi.`,
+        text: `${prefix}Telegram orqali ${targetContact}ga "${message}" xabari yuborildi va tasdiqlandi.`,
         spokenText: 'Telegram xabari yuborildi, boshliq.',
         tools: ['telegram_send_message'],
         taskState: TASK_STATES.COMPLETED,
@@ -279,6 +400,47 @@ export class AgentOrchestrator {
     }
     const ws = d.windowStatus ?? 'FAILED'
     const code = d.code ?? ''
+
+    // Safe single idempotent retry when Windows temporarily denied focus/tray restore
+    // BEFORE any text was typed or Enter was pressed (duplicate send is impossible!).
+    if (
+      !_fgRetried &&
+      !signal?.aborted &&
+      (code === 'tray_restore_failed' || code === 'foreground_activation_denied' || code === 'focus_lost')
+    ) {
+      await new Promise((r) => setTimeout(r, 350))
+      await this.toolRegistry.execute('open_approved_app', { app: 'Telegram' }, { signal }).catch(() => null)
+      await new Promise((r) => setTimeout(r, 250))
+      return await this._executeTelegramSend({
+        contact: targetContact,
+        message,
+        isGroupOrBulk,
+        isSelfChat,
+        notePrefix: prefix,
+        _fgRetried: true,
+        _fuzzyTried,
+        onEvent,
+        signal,
+      })
+    }
+
+    // Backup post-failure fuzzy recovery (e.g. if a contact was missed or exact search failed)
+    if (!isSelfChat && !isGroupOrBulk && code === 'contact_not_found' && !_fuzzyTried) {
+      const fuzzy = await this._tryResolveFuzzyContact({ contact: targetContact, signal })
+      if (fuzzy) {
+        return await this._executeTelegramSend({
+          contact: fuzzy.name,
+          message,
+          isGroupOrBulk: false,
+          isSelfChat: false,
+          notePrefix: fuzzy.dist > 0 ? `Ovozli nom aniqlashtirildi (${fuzzy.name}). ` : prefix,
+          _fgRetried,
+          _fuzzyTried: true,
+          onEvent,
+          signal,
+        })
+      }
+    }
     if (!isSelfChat && !isGroupOrBulk && message && (code === 'contact_not_found' || code === 'ambiguous_contact')) {
       this.memory.setPendingTelegramClarification?.({
         message,
@@ -414,7 +576,16 @@ export class AgentOrchestrator {
 
     const pendingTg = this.memory.getPendingTelegramClarification?.()
     if (pendingTg && this.toolRegistry && intent !== 'capability_query' && intent !== 'memory_recall') {
-      if (pendingTg.reason === 'missing_recipient' && pendingTg.message) {
+      // NEVER let a stale missing_recipient clarification hijack a brand-new FULL command
+      // like "saidrasulov kontaktiga alo deb yoz"! Clear stale pending and run the new turn.
+      if (
+        pendingTg.reason === 'missing_recipient' &&
+        intent === 'telegram_send' &&
+        langTurn.extractedParameters?.contact &&
+        langTurn.extractedParameters?.message
+      ) {
+        this.memory.clearPendingTelegramClarification?.()
+      } else if (pendingTg.reason === 'missing_recipient' && pendingTg.message) {
         const reply = extractBareRecipientReply(langTurn.rawTranscript)
         if (reply?.cancelled) {
           this.memory.clearPendingTelegramClarification?.()
@@ -904,7 +1075,16 @@ export class AgentOrchestrator {
         onEvent?.({ type: 'tool', name: 'telegram_check_inbox' })
         const outcome = await this.toolRegistry.execute('telegram_check_inbox', {}, { signal })
         const d = outcome?.data ?? {}
-        if (outcome?.ok && (d.notificationAccess === 'Allowed' || d.text)) {
+        if (outcome?.ok && (d.source === 'telegram_mtproto' || d.notificationAccess === 'Allowed' || d.text)) {
+          if (d.source === 'telegram_mtproto' && d.text) {
+            return {
+              text: d.text,
+              spokenText: d.spokenText || d.text,
+              tools: ['telegram_check_inbox'],
+              taskState: TASK_STATES.COMPLETED,
+              verified: Boolean(outcome.verified),
+            }
+          }
           const localized = formatTelegramInboxUz({
             telegramRunning: Boolean(d.telegramRunning),
             unreadBadge: d.unreadBadge ?? null,
@@ -939,6 +1119,97 @@ export class AgentOrchestrator {
         tools: [],
         taskState: TASK_STATES.COMPLETED,
         verified: false,
+      }
+    }
+
+    // 0e1c. Start a Telegram Desktop voice or video call to ONE verified contact (NEVER bulk/group!).
+    if (intent === 'telegram_call_query' && this.toolRegistry) {
+      const parsed = extractTelegramCallRequest(langTurn.rawTranscript ?? '')
+      if (parsed.isGroupOrBulk) {
+        return {
+          text: 'Guruh yoki kanalga qo‘ng‘iroq qilish xavfsizlik uchun bloklangan.',
+          spokenText: 'Guruhga qongiroq qilib bolmaydi.',
+          tools: [],
+          taskState: TASK_STATES.FAILED,
+          verified: false,
+        }
+      }
+      let targetContact = parsed.contact
+      let prefix = ''
+      if (!targetContact) {
+        return {
+          text: parsed.callType === 'video'
+            ? 'Kimga video qo‘ng‘iroq qilay? Kontakt nomini ayting.'
+            : 'Kimga qo‘ng‘iroq qilay? Kontakt nomini ayting.',
+          spokenText: 'Kimga qongiroq qilay, boshliq?',
+          tools: [],
+          taskState: TASK_STATES.CLARIFICATION_NEEDED,
+          verified: false,
+        }
+      }
+      const fuzzy = await this._tryResolveFuzzyContact({ contact: targetContact, signal })
+      if (fuzzy) {
+        prefix = fuzzy.dist > 0 ? `Ovozli nom aniqlashtirildi (${fuzzy.name}). ` : ''
+        targetContact = fuzzy.name
+      }
+      onEvent?.({ type: 'tool', name: 'telegram_call' })
+      let outcome = await this.toolRegistry.execute(
+        'telegram_call',
+        { contact: targetContact, callType: parsed.callType, isGroupOrBulk: false },
+        { signal },
+      )
+      let d = outcome?.data ?? {}
+      const code = d.code ?? ''
+      // Safe single foreground retry ONLY when failure occurred strictly BEFORE clicking Call!
+      if (!outcome?.ok && !signal?.aborted && (code === 'focus_failed' || code === 'focus_lost' || code === 'tray_restore_failed' || code === 'foreground_activation_denied')) {
+        await new Promise((r) => setTimeout(r, 300))
+        await this.toolRegistry.execute('open_approved_app', { app: 'Telegram' }, { signal }).catch(() => null)
+        await new Promise((r) => setTimeout(r, 250))
+        outcome = await this.toolRegistry.execute(
+          'telegram_call',
+          { contact: targetContact, callType: parsed.callType, isGroupOrBulk: false },
+          { signal },
+        )
+        d = outcome?.data ?? {}
+      }
+      const labelType = parsed.callType === 'video' ? 'video qo‘ng‘iroq' : 'qo‘ng‘iroq'
+      if (d.callStatus === 'CALL_STARTED_VERIFIED') {
+        return {
+          text: `${prefix}Telegram orqali ${targetContact}ga ${labelType} boshlandi va tasdiqlandi.`,
+          spokenText: parsed.callType === 'video'
+            ? `${targetContact}ga video qongiroq boshlandi, boshliq.`
+            : `${targetContact}ga qongiroq boshlandi, boshliq.`,
+          tools: ['telegram_call'],
+          taskState: TASK_STATES.COMPLETED,
+          verified: true,
+        }
+      }
+      if (d.callStatus === 'CALL_BUTTON_CLICKED') {
+        return {
+          text: `${prefix}Telegram orqali ${targetContact}ga ${labelType} tugmasi bosildi.`,
+          spokenText: `${targetContact}ga qongiroq tugmasi bosildi.`,
+          tools: ['telegram_call'],
+          taskState: TASK_STATES.COMPLETED,
+          verified: false,
+        }
+      }
+      if (d.callStatus === 'CHAT_OPENED_MANUAL_CALL') {
+        return {
+          text: `${prefix}Telegram’da ${targetContact} chati ochildi, lekin ${labelType} tugmasi avtomatik bosish uchun ko‘rinmadi — yuqori burchakdan bosing.`,
+          spokenText: `${targetContact} chati ochildi. Qongiroq tugmasini ekrandan bosing, boshliq.`,
+          tools: ['telegram_call'],
+          taskState: TASK_STATES.COMPLETED,
+          verified: false,
+        }
+      }
+      const safeErr = sanitizeUserFacingMessage(outcome?.error || d.error || `Telegram orqali ${targetContact}ga ${labelType} boshlab bo‘lmadi.`)
+      return {
+        text: safeErr,
+        spokenText: `${targetContact}ga qongiroq boshlanmadi.`,
+        tools: ['telegram_call'],
+        taskState: TASK_STATES.FAILED,
+        verified: false,
+        error: safeErr,
       }
     }
 
@@ -1131,6 +1402,72 @@ export class AgentOrchestrator {
         taskState: TASK_STATES.NEEDS_CLARIFICATION,
         needsClarification: true,
         verified: false,
+      }
+    }
+
+    // 0e1o. Real verified "On This Day" historical events (Wikipedia REST API + exact calendar math — ZERO hallucinations!).
+    if (intent === 'on_this_day_query' && this.toolRegistry) {
+      onEvent?.({ type: 'tool', name: 'web_on_this_day' })
+      const outcome = await this.toolRegistry.execute('web_on_this_day', {}, { signal })
+      const d = outcome?.data ?? {}
+      if (outcome?.ok && outcome?.verified && Array.isArray(d.events) && d.events.length > 0) {
+        const now = new Date()
+        const uzMonths = ['yanvar', 'fevral', 'mart', 'aprel', 'may', 'iyun', 'iyul', 'avgust', 'sentyabr', 'oktyabr', 'noyabr', 'dekabr']
+        const uzDays = ['yakshanba', 'dushanba', 'seshanba', 'chorshanba', 'payshanba', 'juma', 'shanba']
+        const ny = Number.isInteger(d.daysUntilNewYear) ? { days: d.daysUntilNewYear, nextYear: d.nextYear } : daysUntilNewYear(now)
+        const header = isEn
+          ? `Today is ${d.dateLabel}. Days until New Year (${ny.nextYear}): ${ny.days}. Verified events on this day (Wikipedia):`
+          : isRu
+            ? `Сегодня ${d.dateLabel}. До Нового ${ny.nextYear} года осталось дней: ${ny.days}. Проверенные события этого дня (Wikipedia):`
+            : `Bugun ${now.getFullYear()}-yil ${now.getDate()}-${uzMonths[now.getMonth()]}, ${uzDays[now.getDay()]} (${ny.nextYear}-yil Yangi yilgacha ${ny.days} kun qoldi).\nTarixda bugun yuz bergan tasdiqlangan voqealar (Wikipedia):`
+        const rawList = (isRu && Array.isArray(d.ruEvents) && d.ruEvents.length > 0 ? d.ruEvents : d.events).slice(0, 5)
+        // When LLM router is available, ask it to translate/summarize strictly from verified Wikipedia facts!
+        if (this.router && !isEn && !isRu) {
+          try {
+            const factsText = rawList.map((e) => `- ${e.year}: ${e.text}`).join('\n')
+            const trSignal = signal
+              ? AbortSignal.any([signal, AbortSignal.timeout(7_000)])
+              : AbortSignal.timeout(7_000)
+            const tr = await this.router.chat({
+              messages: [{ role: 'user', content: `Quyidagi Wikipedia tasdiqlangan tarixiy faktlarni o'zbek lotin tilida tabiiy, qisqa va ANIQ tarjima qiling. HECH QANDAY boshqa sana, bayram, yubiley yoki yangi fakt qo'shmang! Har bir qatorni "- YIL: matn" shaklida qoldiring:\n${factsText}` }],
+              systemPrompt: 'Siz aniq fakt tarjimonisiz. Faqat berilgan matndagi faktlarni o‘zbek tiliga o‘giring, hech narsa to‘qimang.',
+              tools: [],
+              stream: false,
+              signal: trSignal,
+            })
+            const translated = String(tr?.text ?? '').trim()
+            if (translated && translated.length > 20) {
+              return {
+                text: `${header}\n${translated}`,
+                spokenText: `Bugun ${now.getDate()}-${uzMonths[now.getMonth()]}, Yangi yilgacha ${ny.days} kun qoldi. Tarixdagi tasdiqlangan voqealar ekranda, boshliq.`,
+                tools: ['web_on_this_day'],
+                taskState: TASK_STATES.COMPLETED,
+                verified: true,
+              }
+            }
+          } catch { /* fall through to exact verified text */ }
+        }
+        const lines = rawList.map((e) => `- ${e.year}: ${e.text}`)
+        return {
+          text: [header, ...lines].join('\n'),
+          spokenText: isEn
+            ? `Today is ${d.dateLabel}, with verified historical events from Wikipedia.`
+            : isRu
+              ? `Сегодня ${d.dateLabel}. Проверенные исторические события из Wikipedia на экране.`
+              : `Bugun ${now.getDate()}-${uzMonths[now.getMonth()]}, Yangi yilgacha ${ny.days} kun qoldi. Tarixiy voqealar ekranda, boshliq.`,
+          tools: ['web_on_this_day'],
+          taskState: TASK_STATES.COMPLETED,
+          verified: true,
+        }
+      }
+      const failMsg = 'Hozir ushbu sana bo‘yicha tasdiqlangan tarixiy ma’lumotlarni olib bo‘lmadi.'
+      return {
+        text: failMsg,
+        spokenText: failMsg,
+        tools: ['web_on_this_day'],
+        taskState: TASK_STATES.FAILED,
+        verified: false,
+        error: failMsg,
       }
     }
 
@@ -1563,13 +1900,20 @@ export class AgentOrchestrator {
     // 1b. Honest, natural capability & owner identity self-description (< 5 ms, zero LLM call, ZERO Windows tools!).
     if (intent === 'capability_query') {
       const lowerQ = `${langTurn.searchText ?? ''} ${langTurn.rawTranscript ?? ''}`.toLowerCase()
-      if (/(egang|egasi|dasturchi|yaratgan|yaratdi|men\s+kimman|ismim|owner|owns\s+you|created\s+you|made\s+you|who\s+are\s+you|sen\s+kimsan|владелец|создал|кто\s+ты)/i.test(lowerQ)) {
+      if (/(egang|egasi|egam|dasturchi|yaratuvchi|yaratgan|yaratdi|yasad|tuzd|qurd|m[ae]n\s+kimman|ismim|owner|owns\s+you|created\s+you|made\s+you|who\s+are\s+you|s[ae]n\s+kimsan|владелец|создал|кто\s+ты)/i.test(lowerQ)) {
+        const ownerText = isEn
+          ? 'I am JARVIS. My owner and developer is Firdavs.'
+          : isRu
+            ? 'Я JARVIS. Мой владелец и разработчик — Фирдавс (Firdavs).'
+            : 'Men JARVISman. Egam va dasturchim — Firdavs.'
+        const ownerSpoken = isEn
+          ? 'I am Jarvis. My owner and developer is Firdavs.'
+          : isRu
+            ? 'Я Джарвис. Мой владелец и разработчик, Фирдавс.'
+            : 'Men Jarvisman. Egam va dasturchim, Firdavs.'
         return {
-          text: isEn
-            ? 'I am JARVIS. My owner and developer is Firdavs.'
-            : isRu
-              ? 'Я JARVIS. Мой владелец и разработчик — Фирдавс (Firdavs).'
-              : 'Men JARVISman. Egam va dasturchim — Firdavs.',
+          text: ownerText,
+          spokenText: ownerSpoken,
           tools: [],
         }
       }
@@ -2423,7 +2767,27 @@ export class AgentOrchestrator {
           provider: activeProvider,
           model: activeModel,
         })
-      } else for (let step = 0; step < this.maxSteps; step++) {
+      } else {
+        // Auto web-grounding: for ANY factual/history/date/knowledge question, fetch verified
+        // internet facts (Wikipedia UZ/EN/RU + DuckDuckGo) BEFORE calling the LLM so free models
+        // never hallucinate fake dates, anniversaries, names, or statistics!
+        let groundedBlock = ''
+        if (this.toolRegistry && shouldAutoGroundQuery(langTurn.rawTranscript || userText, intent)) {
+          try {
+            const gRes = await this.toolRegistry.execute(
+              'web_search_knowledge',
+              { query: langTurn.rawTranscript || userText },
+              { signal },
+            )
+            if (gRes?.ok && gRes?.verified && gRes.data?.facts?.length) {
+              groundedBlock = formatKnowledgeContextBlock(gRes.data)
+              invokedTools.push('web_search_knowledge')
+              verifiedOutcome = true
+              onEvent?.({ type: 'tool', name: 'web_search_knowledge' })
+            }
+          } catch { /* non-fatal: proceed honestly without inventing facts */ }
+        }
+        for (let step = 0; step < this.maxSteps; step++) {
         if (signal?.aborted) {
           throw new ProviderError({
             code: ERROR_CODES.CANCELLED,
@@ -2467,9 +2831,12 @@ export class AgentOrchestrator {
           bufferedDeltas = []
         }
 
+        const sysWithGround = groundedBlock
+          ? `${this._buildSystemPrompt(langTurn.outputLanguage, { toolsAvailable: toolSchemas.length > 0 })}\n\n${groundedBlock}`
+          : this._buildSystemPrompt(langTurn.outputLanguage, { toolsAvailable: toolSchemas.length > 0 })
         const res = await this.router.chat({
           messages: this.memory.getMessages(),
-          systemPrompt: this._buildSystemPrompt(langTurn.outputLanguage, { toolsAvailable: toolSchemas.length > 0 }),
+          systemPrompt: sysWithGround,
           tools: toolSchemas,
           provider,
           model,
@@ -2668,6 +3035,7 @@ export class AgentOrchestrator {
           }
         }
       }
+      }
 
       if (signal?.aborted) {
         throw new ProviderError({
@@ -2675,6 +3043,19 @@ export class AgentOrchestrator {
           message: 'Turn cancelled.',
           provider: activeProvider ?? 'orchestrator',
         })
+      }
+      // Anti-hallucination guard: NEVER let the LLM claim a Telegram message was sent / is being sent
+      // when NO Telegram tool was actually executed!
+      if (
+        invokedTools.length === 0 &&
+        !failedToolError &&
+        /telegram\w*/i.test(finalText) &&
+        /(?:xabar(?:i|ni)?\s+(?:yuborilmoqda|yuborildi|yubordim|jo['’`ʻ]?natildi)|yuborilmoqda)/i.test(finalText)
+      ) {
+        failedToolError = 'Telegram xabari yuborilmadi — kontakt nomi va xabar matnini aniqroq ayting.'
+        finalText = failedToolError
+        fastSpokenText = 'Telegram xabari yuborilmadi. Kontakt nomini aniqroq ayting.'
+        verifiedOutcome = false
       }
       transition(fastTaskState ?? (failedToolError ? TASK_STATES.FAILED : TASK_STATES.COMPLETED))
       this.memory.recordTask({

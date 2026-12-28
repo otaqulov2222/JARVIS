@@ -34,10 +34,29 @@ export type ActiveMicInfo = {
   capabilitiesSupported: boolean
 }
 
+/**
+ * Near-field primary-voice DSP profile (dynamic SNR-based in `wav-encoder.ts`).
+ * Hardware capture keeps `echoCancellation`, `noiseSuppression`, and
+ * `autoGainControl` ON so quiet Windows mics are never muted below Whisper's
+ * speech floor; `isolateDominantVoice()` then strips rumble, attenuates distant
+ * quieter chatter relative to the dominant speaker peak, and peak-normalizes.
+ */
+export const NEAR_FIELD_DSP = {
+  highPassHz: 95,
+  lowPassHz: 4200,
+  dominantRatio: 0.24,
+  noiseFloorMultiplier: 1.9,
+  attenuationGain: 0.15,
+  targetPeak: 0.78,
+  maxNormalizeGain: 6.0,
+} as const
+
 let stream: MediaStream | null = null
 let activeDeviceId = ''
 let ctx: AudioContext | null = null
 let srcNode: MediaStreamAudioSourceNode | null = null
+let hpFilter: BiquadFilterNode | null = null
+let lpFilter: BiquadFilterNode | null = null
 let analyser: AnalyserNode | null = null
 let buf: Uint8Array | null = null
 let timeBuf: Float32Array<ArrayBuffer> | null = null
@@ -128,6 +147,8 @@ export async function getMic(deviceId?: string): Promise<MediaStream> {
   const audioConstraint: MediaTrackConstraints = {
     echoCancellation: true,
     noiseSuppression: true,
+    // Keep AGC ON so quiet desktop/headset mics remain audible; distant background
+    // chatter is attenuated dynamically relative to the speaker peak in wav-encoder.ts.
     autoGainControl: true,
     ...(wantId ? { deviceId: { exact: wantId } } : {}),
   }
@@ -150,33 +171,62 @@ export async function getMic(deviceId?: string): Promise<MediaStream> {
   return stream
 }
 
-export async function startAnalyser(deviceId?: string): Promise<void> {
-  const s = await getMic(deviceId)
-  if (analyser && ctx && ctx.state !== 'closed') {
+function ensureNearFieldChain(s: MediaStream): void {
+  if (analyser && ctx && ctx.state !== 'closed' && srcNode) {
     if (ctx.state === 'suspended') void ctx.resume().catch(() => {})
     return
   }
   ctx = new AudioContext()
   if (ctx.state === 'suspended') void ctx.resume().catch(() => {})
   srcNode = ctx.createMediaStreamSource(s)
+  hpFilter = ctx.createBiquadFilter()
+  hpFilter.type = 'highpass'
+  hpFilter.frequency.value = NEAR_FIELD_DSP.highPassHz
+  hpFilter.Q.value = 0.707
+
+  lpFilter = ctx.createBiquadFilter()
+  lpFilter.type = 'lowpass'
+  lpFilter.frequency.value = NEAR_FIELD_DSP.lowPassHz
+  lpFilter.Q.value = 0.707
+
   analyser = ctx.createAnalyser()
   analyser.fftSize = 512
-  analyser.smoothingTimeConstant = 0.65
-  srcNode.connect(analyser)
+  analyser.smoothingTimeConstant = 0.55
+
+  srcNode.connect(hpFilter)
+  hpFilter.connect(lpFilter)
+  lpFilter.connect(analyser)
+
   buf = new Uint8Array(analyser.frequencyBinCount)
   timeBuf = new Float32Array(analyser.fftSize)
 }
 
+/** Return live hardware mic stream (never gated/muted by a suspended AudioContext!).
+ *  Real SNR-based near-field isolation & normalization run in memory in `wav-encoder.ts`. */
+export async function getFilteredMic(deviceId?: string): Promise<MediaStream> {
+  const raw = await getMic(deviceId)
+  ensureNearFieldChain(raw)
+  return raw
+}
+
+export async function startAnalyser(deviceId?: string): Promise<void> {
+  const s = await getMic(deviceId)
+  ensureNearFieldChain(s)
+}
+
 /** Fully stop ALL MediaStreamTracks and close AudioContext so OS mic turns OFF. */
 export function releaseMic(): void {
-  if (srcNode) {
+  for (const node of [srcNode, hpFilter, lpFilter]) {
+    if (!node) continue
     try {
-      srcNode.disconnect()
+      node.disconnect()
     } catch {
       /* noop */
     }
-    srcNode = null
   }
+  srcNode = null
+  hpFilter = null
+  lpFilter = null
   analyser = null
   buf = null
   timeBuf = null

@@ -70,6 +70,11 @@ const ACTION_LABELS: Record<string, Labels> = {
     cyrl: 'Telegram чатини очиш',
     en: 'Open Telegram chat',
   },
+  telegram_call: {
+    uz: 'Telegram qo‘ng‘irog‘i',
+    cyrl: 'Telegram қўнғироғи',
+    en: 'Telegram call',
+  },
   telegram_check_inbox: {
     uz: 'Telegram bildirishnomalarini tekshirish',
     cyrl: 'Telegram билдиришномаларини текшириш',
@@ -179,6 +184,16 @@ const ACTION_LABELS: Record<string, Labels> = {
     uz: 'Yangiliklarni olish',
     cyrl: 'Янгиликларни олиш',
     en: 'Fetch latest news',
+  },
+  web_on_this_day: {
+    uz: 'Tarixda bugun',
+    cyrl: 'Тарихда бугун',
+    en: 'On this day in history',
+  },
+  web_search_knowledge: {
+    uz: 'Internetdan qidirish',
+    cyrl: 'Интернетдан қидириш',
+    en: 'Web fact search',
   },
   workspace_edit_file: {
     uz: 'Faylni tahrirlash',

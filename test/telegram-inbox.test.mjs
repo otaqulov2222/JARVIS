@@ -19,6 +19,7 @@ test('telegram_check_inbox reads real Windows notification signals, extracts unr
   // Verify live PowerShell 5.1 AST parses cleanly with ZERO errors!
   let capturedScript = ''
   await checkTelegramInbox({
+    mtprotoCheckFn: null,
     runner: async ({ script }) => {
       capturedScript = script
       return { ok: true, notificationAccess: 'Allowed', telegramRunning: false, notifications: [] }
@@ -46,6 +47,7 @@ test('telegram_check_inbox reads real Windows notification signals, extracts unr
       allowWrites: false,
       approvalEngine: new ApprovalEngine(),
       checkTelegramInboxFn: async () => checkTelegramInbox({
+        mtprotoCheckFn: null,
         runner: async () => ({
           ok: true,
           notificationAccess: 'Allowed',
@@ -76,6 +78,7 @@ test('telegram_check_inbox reads real Windows notification signals, extracts unr
       allowWrites: false,
       approvalEngine: new ApprovalEngine(),
       checkTelegramInboxFn: async () => checkTelegramInbox({
+        mtprotoCheckFn: null,
         runner: async () => ({
           ok: true,
           notificationAccess: 'Allowed',

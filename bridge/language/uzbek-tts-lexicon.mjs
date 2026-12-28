@@ -59,10 +59,24 @@ export function toSpokenUzbek(input, { outputLanguage = 'uz-Latn' } = {}) {
     // Uzbek TTS pronunciation lexicon (UI text stays unchanged!).
     s = s
       .replace(/\bJ\.A\.R\.V\.I\.S\.?\b/gi, 'Jarvis')
-      .replace(/\bJARVIS(?=(?:man|ning|ga|ni|da|dan)?\b)/gi, 'Jarvis')
+      .replace(/\bJARVIS(?=(?:man|ning|ga|ni|da|dan|im|dek|siz)?\b)/gi, 'Jarvis')
       .replace(/\bYouTube\b/gi, 'Yutub')
       .replace(/\bVaksinaMed\b/gi, 'Vaksina Med')
       .replace(/\bTelegram\b/gi, 'Telegram')
+      .replace(/\bGoogle\s+Chrome\b/gi, 'Gugl Xrom')
+      .replace(/\bChrome\b/gi, 'Xrom')
+      .replace(/\bGmail\b/gi, 'Jimeyl')
+      .replace(/\bWi-?Fi\b/gi, 'Vay-fay')
+      .replace(/\bCursor\b/gi, 'Kursor')
+      .replace(/\bPowerShell\b/gi, 'Pauer Shell')
+      .replace(/\bChatGPT\b/gi, 'Chat Ji-Pi-Ti')
+      .replace(/\bAI\b/g, 'Ey-Ay')
+      .replace(/\bIT\b/g, 'Ay-Ti')
+      .replace(/\bUSB\b/g, 'Yu-Es-Bi')
+      .replace(/\bPDF\b/g, 'Pi-Di-Ef')
+      .replace(/\bVPN\b/g, 'Vi-Pi-En')
+      .replace(/\bSMS\b/g, 'Es-Em-Es')
+      .replace(/\bURL\b/g, 'Yu-Ar-El')
     s = verbalizeUzbekNumbers(s)
   } else {
     s = s
@@ -71,7 +85,13 @@ export function toSpokenUzbek(input, { outputLanguage = 'uz-Latn' } = {}) {
       .replace(/\b(\d+)\s*%/g, '$1 percent')
   }
 
+  // Turn dashes & prose colons into natural brief breaths so Gapiring reads smoothly.
   s = s
+    .replace(/\s*[—–]\s*/g, ', ')
+    .replace(/\s+-\s+/g, ', ')
+    .replace(/[«»“”"]/g, ' ')
+    .replace(/:\s+/g, ', ')
+    .replace(/,\s*,+/g, ',')
     .replace(/\s+([.,!?;:])/g, '$1')
     .replace(/[,:;]\s*([.!?])/g, '$1')
     .replace(/\.{2,}/g, '.')

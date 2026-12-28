@@ -14,6 +14,7 @@
  *   - Honestly reports `buffered-wav` vs `worker-chunked-pcm` streaming modes.
  */
 
+import { cpus } from 'node:os'
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -65,7 +66,7 @@ export class GapiringEdgeTts {
     runtimeDir = DEFAULT_TTS_RUNTIME_DIR,
     modelDir = DEFAULT_GAPIRING_MODEL_DIR,
     workerScript = DEFAULT_GAPIRING_WORKER,
-    threads = 2,
+    threads = Math.max(2, Math.min(4, Math.floor((cpus()?.length || 4) / 2) || 2)),
     timeoutMs = 30_000,
   } = {}) {
     this.runtimeDir = runtimeDir
@@ -135,6 +136,29 @@ export class GapiringEdgeTts {
   async _getWorker() {
     if (this._worker && this._workerReady) return this._workerReady
     return this._spawnWorker()
+  }
+
+  /** Pre-load the ONNX/WASM sessions inside the isolated worker (non-blocking). */
+  async prewarm() {
+    const worker = await this._getWorker()
+    return new Promise((resolveWarm) => {
+      const timer = setTimeout(() => {
+        worker.off('message', onMsg)
+        resolveWarm({ warmed: false, reason: 'timeout' })
+      }, 20_000)
+      const onMsg = (m) => {
+        if (m?.type === 'warmed' || m?.type === 'loaded') {
+          this.loadMs = m.loadMs ?? this.loadMs
+          if (m?.type === 'warmed') {
+            clearTimeout(timer)
+            worker.off('message', onMsg)
+            resolveWarm({ warmed: true, loadMs: this.loadMs, error: m.error ?? null })
+          }
+        }
+      }
+      worker.on('message', onMsg)
+      worker.postMessage({ type: 'warmup' })
+    })
   }
 
   async _terminateActiveWorker() {

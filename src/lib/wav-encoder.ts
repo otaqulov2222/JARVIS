@@ -60,7 +60,50 @@ function downmixToMono(audioBuffer: AudioBuffer): Float32Array {
   return out
 }
 
-/** Deterministic linear resampling to targetSampleRate (16 kHz). */
+/** Anti-aliased downsampling via browser OfflineAudioContext (falls back to windowed average). */
+async function resampleAntiAliased(
+  audioBuffer: AudioBuffer,
+  targetRate: number,
+): Promise<Float32Array> {
+  if (audioBuffer.sampleRate === targetRate) return downmixToMono(audioBuffer)
+  const OfflineCtx =
+    (typeof OfflineAudioContext !== 'undefined' ? OfflineAudioContext : undefined) ??
+    (typeof window !== 'undefined' ? (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext : undefined)
+  if (OfflineCtx) {
+    try {
+      const targetLen = Math.max(1, Math.round(audioBuffer.duration * targetRate))
+      const off = new OfflineCtx(1, targetLen, targetRate)
+      const src = off.createBufferSource()
+      src.buffer = audioBuffer
+      src.connect(off.destination)
+      src.start(0)
+      const rendered = await off.startRendering()
+      return new Float32Array(rendered.getChannelData(0))
+    } catch {
+      /* fall through to boxcar-filtered linear fallback */
+    }
+  }
+  const mono = downmixToMono(audioBuffer)
+  const ratio = audioBuffer.sampleRate / targetRate
+  if (ratio > 1.5) {
+    // Simple anti-aliasing boxcar pre-filter before decimation to prevent high-freq foldback.
+    const half = Math.max(1, Math.floor(ratio / 2))
+    const filtered = new Float32Array(mono.length)
+    for (let i = 0; i < mono.length; i++) {
+      let sum = 0
+      let cnt = 0
+      const start = Math.max(0, i - half)
+      const end = Math.min(mono.length - 1, i + half)
+      for (let j = start; j <= end; j++) {
+        sum += mono[j]
+        cnt++
+      }
+      filtered[i] = sum / cnt
+    }
+    return resampleLinear(filtered, audioBuffer.sampleRate, targetRate)
+  }
+  return resampleLinear(mono, audioBuffer.sampleRate, targetRate)
+}
 function resampleLinear(input: Float32Array, fromRate: number, toRate: number): Float32Array {
   if (fromRate === toRate || input.length === 0) return input
   const ratio = fromRate / toRate
@@ -73,6 +116,114 @@ function resampleLinear(input: Float32Array, fromRate: number, toRate: number): 
     const a = input[idx] ?? 0
     const b = input[Math.min(idx + 1, input.length - 1)] ?? a
     out[i] = a + (b - a) * frac
+  }
+  return out
+}
+
+/**
+ * Dynamic SNR-based Near-Field Primary-Voice Isolation & Safe Peak Normalization.
+ *
+ * Works purely in memory on 16 kHz mono PCM right before sending to Whisper:
+ *   1. 1st-order high-pass (~90 Hz) strips DC offset, AC/fan/desk rumble.
+ *   2. Computes 20 ms frame RMS, finds real room noise floor (15th pct) and
+ *      dominant speaker peak (95th pct) — zero hardcoded mic threshold!
+ *   3. Soft downward expander keeps the closest strongest voice at 1.0 (with
+ *      fast attack & 160 ms release so word tails are never clipped) while
+ *      attenuating distant quieter chatter/noise toward 0.15 (-16 dB).
+ *   4. Safely peak-normalizes real speech (never dead silence!) toward -2.1 dBFS
+ *      (max +15.5 dB / 6x makeup gain) so even quiet Windows mics decode cleanly.
+ */
+export function isolateDominantVoice(input: Float32Array, sampleRate = TARGET_SAMPLE_RATE): Float32Array {
+  const n = input.length
+  if (n < 320) return input
+
+  // 1. 1st-order high-pass filter (~90 Hz) removing DC/fan/desk rumble.
+  const rc = 1 / (2 * Math.PI * 90)
+  const dt = 1 / Math.max(8000, sampleRate)
+  const alpha = rc / (rc + dt)
+  const hp = new Float32Array(n)
+  let prevX = input[0]
+  let prevY = 0
+  hp[0] = input[0]
+  for (let i = 1; i < n; i++) {
+    const x = input[i]
+    const y = alpha * (prevY + x - prevX)
+    hp[i] = y
+    prevX = x
+    prevY = y
+  }
+
+  // 2. Measure 20 ms frame RMS profile.
+  const frameLen = Math.max(160, Math.round(sampleRate * 0.02))
+  const nFrames = Math.max(1, Math.floor(n / frameLen))
+  const frameRms = new Float32Array(nFrames)
+  for (let f = 0; f < nFrames; f++) {
+    const base = f * frameLen
+    let sq = 0
+    for (let i = 0; i < frameLen; i++) {
+      const v = hp[base + i]
+      sq += v * v
+    }
+    frameRms[f] = Math.sqrt(sq / frameLen)
+  }
+
+  const sorted = Array.from(frameRms).sort((a, b) => a - b)
+  const noiseFloor = sorted[Math.floor((sorted.length - 1) * 0.15)] ?? 0
+  const speechPeakRms = sorted[Math.floor((sorted.length - 1) * 0.95)] ?? 0
+
+  // Leave truly dead silence untouched so we never amplify background hiss.
+  if (speechPeakRms < 0.0025) return hp
+
+  // 3. Soft SNR-based downward expander WITH 120 ms pre-roll lookahead so
+  //    low-energy opening consonants ("S", "J", "Sh", "Ch", "F", "H", "T", "K", "P")
+  //    are NEVER clipped or turned into "alom" / "olamom"!
+  const activeThr = Math.max(noiseFloor * 1.6, speechPeakRms * 0.12)
+  const atten = 0.25
+  const LOOKAHEAD_FRAMES = 6 // 120 ms pre-roll before every speech onset!
+  const HOLD_FRAMES = 10     // 200 ms tail hold preserves word endings!
+  const rawDominant = new Uint8Array(nFrames)
+  for (let f = 0; f < nFrames; f++) {
+    if (frameRms[f] >= activeThr) rawDominant[f] = 1
+  }
+  const openMask = new Uint8Array(nFrames)
+  for (let f = 0; f < nFrames; f++) {
+    if (!rawDominant[f]) continue
+    const start = Math.max(0, f - LOOKAHEAD_FRAMES)
+    const end = Math.min(nFrames - 1, f + HOLD_FRAMES)
+    for (let k = start; k <= end; k++) openMask[k] = 1
+  }
+
+  const out = new Float32Array(n)
+  let gain = openMask[0] ? 1.0 : atten
+
+  for (let f = 0; f < nFrames; f++) {
+    const target = openMask[f] ? 1.0 : atten
+    const step = target > gain ? 0.9 : 0.35
+    const base = f * frameLen
+    const nextGain = gain + (target - gain) * step
+    for (let i = 0; i < frameLen; i++) {
+      const t = i / frameLen
+      out[base + i] = hp[base + i] * (gain + (nextGain - gain) * t)
+    }
+    gain = nextGain
+  }
+  for (let i = nFrames * frameLen; i < n; i++) {
+    out[i] = hp[i] * gain
+  }
+
+  // 4. Safe peak normalization when real speech stands clearly above floor.
+  let maxPeak = 0
+  for (let i = 0; i < n; i++) {
+    const a = Math.abs(out[i])
+    if (a > maxPeak) maxPeak = a
+  }
+  const snr = speechPeakRms / Math.max(noiseFloor, 0.0005)
+  if (maxPeak >= 0.004 && maxPeak < 0.72 && snr >= 1.6) {
+    const normGain = Math.min(6.0, 0.78 / maxPeak)
+    for (let i = 0; i < n; i++) {
+      const v = out[i] * normGain
+      out[i] = v > 0.96 ? 0.96 : v < -0.96 ? -0.96 : v
+    }
   }
   return out
 }
@@ -120,9 +271,9 @@ export async function convertBlobToPcmWav(
         `Yozuv davomiyligi (${decoded.duration.toFixed(1)}s) maksimal ${MAX_AUDIO_DURATION_SEC}s chegaradan oshdi — qisqaroq buyruq ayting.`,
       )
     }
-    const mono = downmixToMono(decoded)
-    const resampled = resampleLinear(mono, decoded.sampleRate, TARGET_SAMPLE_RATE)
-    const wavBlob = encodeMonoPcmWav(resampled, TARGET_SAMPLE_RATE)
+    const resampled = await resampleAntiAliased(decoded, TARGET_SAMPLE_RATE)
+    const isolated = isolateDominantVoice(resampled, TARGET_SAMPLE_RATE)
+    const wavBlob = encodeMonoPcmWav(isolated, TARGET_SAMPLE_RATE)
     return {
       wavBlob,
       durationSec: Number(decoded.duration.toFixed(3)),

@@ -103,9 +103,11 @@ test('ToolRegistry enforces read-only policy, no shell/delete tools, approvals, 
       auditLogger: audit,
     })
 
-    // No shell, bash, exec, cmd, remove, or file-delete tools exposed (only explicitly scoped telegram_delete_message)
+    // No unrestricted shell, bash, exec, cmd, remove, or file-delete tools exposed
+    // (only explicitly scoped telegram_delete_message and 2-tier safe PowerShell tools).
+    const SCOPED_SAFE_TOOLS = new Set(['telegram_delete_message', 'powershell_diag', 'powershell_run_approved'])
     const names = registry.getPublicList().map((t) => t.name)
-    const forbidden = names.filter((n) => n !== 'telegram_delete_message')
+    const forbidden = names.filter((n) => !SCOPED_SAFE_TOOLS.has(n))
     assert.equal(forbidden.some((n) => /shell|bash|exec|cmd|delete|remove/i.test(n)), false)
 
     // High-risk actions hard-blocked in read-only mode

@@ -540,3 +540,68 @@ export async function fetchTopNews({
     detail: lastError,
   }
 }
+
+/**
+ * Safely fetch & extract clean main body paragraphs from ONE allowlisted HTTPS news article
+ * (SSRF-guarded via `bridge/net.mjs` `fetchText()`). Used for natural follow-up questions
+ * like "nma sababdan AQSh kubaga zarba berdi" right after showing a headline.
+ */
+export async function fetchNewsArticleExtract(
+  rawUrl,
+  { timeoutMs = 6_000, maxChars = 2_600, signal, fetchFn } = {},
+) {
+  const url = String(rawUrl ?? '').trim()
+  if (!url || !isAllowedNewsUrl(url)) {
+    return { ok: false, verified: false, code: 'blocked_article_host', text: '' }
+  }
+  try {
+    const res = fetchFn
+      ? await fetchFn(url, { timeoutMs, maxBytes: 1_500_000, signal })
+      : await fetchText(url, {
+          timeoutMs,
+          maxBytes: 1_500_000,
+          signal,
+          headers: { accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1' },
+        })
+    const html = String(res?.text ?? '')
+    if (!html) return { ok: false, verified: false, code: 'empty_article', text: '' }
+    const cleaned = html.replace(/<(script|style|nav|header|footer|aside|noscript)[\s\S]*?<\/\1>/gi, ' ')
+    const isKunUz = /(?:^|\.)kun\.uz$/i.test(new URL(url).hostname)
+    const seen = new Set()
+    const paragraphs = []
+    let total = 0
+    for (const m of cleaned.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)) {
+      let p = stripTags(m[1])
+      if (isKunUz) p = normalizeUzbekNewsText(p)
+      if (p.length < 55) continue
+      if (/(?:barcha huquqlar|huquqlar himoya|reklama|elektron manzil|oav sifatida|guvohnoma|tahririyat|telegram\s+kanalimizga|obuna\s+bo['‘’]?ling|©)/i.test(p)) {
+        continue
+      }
+      const key = p.toLowerCase().slice(0, 64)
+      if (seen.has(key)) continue
+      seen.add(key)
+      if (total + p.length > maxChars && paragraphs.length > 0) break
+      paragraphs.push(p)
+      total += p.length
+      if (paragraphs.length >= 10) break
+    }
+    if (paragraphs.length === 0) {
+      return { ok: false, verified: false, code: 'no_paragraphs', text: '' }
+    }
+    return {
+      ok: true,
+      verified: true,
+      url,
+      text: paragraphs.join('\n').slice(0, maxChars),
+      paragraphCount: paragraphs.length,
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      verified: false,
+      code: 'article_fetch_failed',
+      text: '',
+      detail: String(err?.message ?? err).slice(0, 100),
+    }
+  }
+}

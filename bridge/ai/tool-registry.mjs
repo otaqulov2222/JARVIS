@@ -27,6 +27,7 @@ import { fetchOnThisDay, searchWebKnowledge } from '../web-knowledge.mjs'
 import { defaultGmailService } from '../gmail/gmail-service.mjs'
 import { openTelegramChat } from '../windows/telegram-open-chat.mjs'
 import { startTelegramCall } from '../windows/telegram-call.mjs'
+import { runApprovedPowerShell, runSafePowerShellDiag } from '../windows/powershell-exec.mjs'
 import { checkTelegramInbox } from '../windows/telegram-inbox.mjs'
 import { createAndOpenDocument } from '../windows/doc-creator.mjs'
 import { redactSecrets } from './errors.mjs'
@@ -178,6 +179,8 @@ export class ToolRegistry {
     gmailService = defaultGmailService,
     openTelegramChatFn = openTelegramChat,
     callTelegramFn = startTelegramCall,
+    psDiagFn = runSafePowerShellDiag,
+    psApprovedFn = runApprovedPowerShell,
     checkTelegramInboxFn = checkTelegramInbox,
     createDocFn = createAndOpenDocument,
     winDeps = {},
@@ -210,6 +213,8 @@ export class ToolRegistry {
     this.gmailService = gmailService
     this.openTelegramChatFn = openTelegramChatFn
     this.callTelegramFn = callTelegramFn
+    this.psDiagFn = psDiagFn
+    this.psApprovedFn = psApprovedFn
     this.checkTelegramInboxFn = checkTelegramInboxFn
     this.createDocFn = createDocFn
     this.winDeps = winDeps
@@ -245,7 +250,7 @@ export class ToolRegistry {
     }))
   }
 
-  async execute(name, args = {}, { signal = null, ownerConfirmedEmail = false } = {}) {
+  async execute(name, args = {}, { signal = null, ownerConfirmedEmail = false, ownerConfirmedPowerShell = false } = {}) {
     const startedAt = Date.now()
     const def = this.tools.get(name)
     if (!def) {
@@ -331,7 +336,7 @@ export class ToolRegistry {
       reason: def.approvalReason ? def.approvalReason(args) : def.description,
       args,
       allowWrites: this.allowWrites,
-      ownerConfirmed: ownerConfirmedEmail === true,
+      ownerConfirmed: ownerConfirmedEmail === true || (def.name === 'powershell_run_approved' && ownerConfirmedPowerShell === true),
     })
 
     if (!decision.approved) {
@@ -359,7 +364,7 @@ export class ToolRegistry {
     }
 
     try {
-      const result = await def.execute(args ?? {}, { signal, ownerConfirmedEmail })
+      const result = await def.execute(args ?? {}, { signal, ownerConfirmedEmail, ownerConfirmedPowerShell })
       // Phase 2.2.2 invariant: missing `verified` ALWAYS defaults to FALSE!
       const { state, verified } = evaluateToolVerification(result)
       const outcomeOk = !(result && typeof result === 'object' && result.ok === false)
@@ -1485,6 +1490,41 @@ export class ToolRegistry {
       },
       execute: async ({ contact, callType = 'audio', isGroupOrBulk = false } = {}, ctx = {}) =>
         this.callTelegramFn({ contact, callType, isGroupOrBulk, signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'powershell_diag',
+      stage: 9,
+      source: 'powershell-exec',
+      description: 'Run strictly allowlisted read-only Windows PowerShell diagnostics (Test-NetConnection, ping, nslookup, ipconfig, Get-NetAdapter, Get-NetIPAddress, Get-Process, Get-Service, Get-Volume C:, Get-Date, Get-Location, hostname, whoami). Blocks private IPs, chaining, and mutations.',
+      risk: 'low',
+      parameters: {
+        type: 'object',
+        required: ['command'],
+        properties: {
+          command: { type: 'string' },
+        },
+      },
+      execute: async ({ command } = {}, ctx = {}) =>
+        this.psDiagFn({ command, signal: ctx?.signal }),
+    })
+
+    this.register({
+      name: 'powershell_run_approved',
+      stage: 9,
+      source: 'powershell-exec',
+      description: 'Execute one owner-confirmed custom Windows PowerShell command (never runs without explicit owner confirmation of the exact command; permanently blocks D:/E:, .env, secrets, registry, firewall, force kill, recursive delete, iex, and encoded commands).',
+      risk: 'medium',
+      policyTier: 'POWERSHELL_APPROVED',
+      parameters: {
+        type: 'object',
+        required: ['command'],
+        properties: {
+          command: { type: 'string' },
+        },
+      },
+      execute: async ({ command } = {}, ctx = {}) =>
+        this.psApprovedFn({ command, ownerConfirmed: ctx?.ownerConfirmedPowerShell === true, signal: ctx?.signal }),
     })
 
     this.register({

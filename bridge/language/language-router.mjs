@@ -211,15 +211,27 @@ export function detectMultilingualIntent(text) {
   if (/(oldingi\s+(?:gapim|savolim)|oxirgi\s+(?:gapim|savolim)|avvalgi\s+(?:gapim|savolim)|nima\s+dedim|nimani\s+aytgan\s+edim|nimani\s+so'radim|savolim\s+nima\s+edi|esla\b|esingdami|yodingdami|what\s+did\s+i\s+(just\s+)?(?:say|ask)|remember\s+what\s+i|previous\s+(?:message|question)|что\s+я\s+сказал|предыдущее\s+сообщение|вспомни)/i.test(both)) {
     return 'memory_recall'
   }
-  // Explicit follow-up / continuation / explanation cues
-  if (/(?:(?:^|[^\p{L}])(?:davom\s+et(?=$|[^\p{L}])|batafsilroq|shuni\s+tushuntir|buni\s+tushuntir|continue(?=$|[^\p{L}])|go\s+on(?=$|[^\p{L}])|explain\s+that|продолжи(?=$|[^\p{L}])|подробнее)|javobni\s+qisqaroq|qisqaroq\s+(?:ber|yoz|ayt|tushuntir)|qisqa\s+qilib\s+(?:ber|yoz|ayt)|nima\s+uchun\s+(?:bu|bunday|shunday)\s+javob|nega\s+(?:bunday|shunday)\s+(?:javob|deding)|shorter\s+answer|why\s+did\s+you\s+(?:say|choose))/iu.test(both)) {
+  // Explicit follow-up / continuation / depth / style cues
+  if (/(?:(?:^|[^\p{L}])(?:davom\s+et(?=$|[^\p{L}])|batafsilroq|to['ʼʻ’`]?liqroq|toliqroq|kengroq|chuqurroq|shuni\s+tushuntir|buni\s+tushuntir|oddiy\s+tilda|sodda\s+tilda|tushunarli\s+qilib|ro['ʼʻ’`]?yxat\s+qilib|asosiy\s+nuqta\w*|continue(?=$|[^\p{L}])|go\s+on(?=$|[^\p{L}])|explain\s+that|more\s+detail|продолжи(?=$|[^\p{L}])|подробнее)|javobni\s+qisqaroq|qisqaroq\s+(?:ber|yoz|ayt|tushuntir)|qisqa\s+qilib\s+(?:ber|yoz|ayt)|nima\s+uchun\s+(?:bu|bunday|shunday)\s+javob|nega\s+(?:bunday|shunday)\s+(?:javob|deding)|shorter\s+answer|why\s+did\s+you\s+(?:say|choose))/iu.test(both)) {
     return 'followup'
   }
   if (/(bufer|clipboard|nusxa|copied|paste|копирован|буфер)/i.test(both)) {
     return 'clipboard'
   }
-  // Live internet speed test (ping, download, upload Mbps via Cloudflare) — BEFORE system_inspect / LLM!
-  const hasSpeedtestCue = /(?:(?:internet|net|wi[- ]?fi|tarmoq|ulanish|yuklash|yuklab\s+olish|интернет|вай[- ]?фай|сеть)\w*\s+(?:tezlig\w*|tezlik\w*|скорост\w*|speed)|(?:tezlig\w*|tezlik\w*)\s+(?:internet|wi[- ]?fi|tarmoq|ulanish)\w*|\bspeed\s*test\b|\bспидтест\b|\bping\s+(?:qancha|necha|nechi|tekshir\w*|o['ʼʻ’`]?lcha\w*)|\bpingni\s+(?:o['ʼʻ’`]?lcha\w*|tekshir\w*|bilib\s+ber)|\b(?:internet|wi[- ]?fi)\s+necha\s+(?:megabit|mbps|mb))/i.test(both)
+  // Explicit PowerShell diagnostic or custom command execution (leaves "yangi powershell och" untouched for open_resource!)
+  const isPurePsWindow = /^\s*(?:yangi\s+)?powershell(?:ni)?\s+(?:och\w*|yop\w*|ishga\s+tushir\w*)[\s!.]*$/i.test(rawLower)
+  const hasExplicitPsCmd =
+    !isPurePsWindow &&
+    (
+      /^\s*(?:powershell|ps)\s*:\s*\S+/i.test(rawLower) ||
+      /^\s*(?:yangi\s+)?powershell(?:da|dan)?\s+(?:test-netconnection|get-\w+|ipconfig|ping|nslookup|hostname|whoami|dir\b|ls\b|netstat|systeminfo|node\b|npm\b|git\b|python\b|echo\b|write-output|measure-object|resolve-dnsname|tracert|["'“”`])/i.test(rawLower) ||
+      /^\s*(?:test-netconnection|get-netadapter|get-netipaddress|get-volume|ipconfig|nslookup)\b/i.test(rawLower)
+    )
+  if (hasExplicitPsCmd) {
+    return 'powershell_exec_query'
+  }
+  // Live internet speed / connectivity check (ping, download, upload Mbps via Cloudflare) — BEFORE system_inspect / LLM!
+  const hasSpeedtestCue = /(?:(?:internet|net|wi[- ]?fi|tarmoq|интернет|вай[- ]?фай|сеть)\w*\s+(?:tezlig\w*|tezlik\w*|скорост\w*|speed|api(?:ni|si)?|ip(?:ni|si)?|ulanish\w*|holat\w*|ishlay\w*|tekshir\w*)|(?:tezlig\w*|tezlik\w*|ulanish\w*)\s+(?:internet|wi[- ]?fi|tarmoq)\w*|internet(?:ni|ning)?\s+tekshir\w*|tarmoqni\s+tekshir\w*|\bspeed\s*test\b|\bспидтест\b|\bping\s+(?:qancha|necha|nechi|tekshir\w*|o['ʼʻ’`]?lcha\w*)|\bpingni\s+(?:o['ʼʻ’`]?lcha\w*|tekshir\w*|bilib\s+ber)|\b(?:internet|wi[- ]?fi)\s+necha\s+(?:megabit|mbps|mb))/i.test(both)
   if (hasSpeedtestCue) {
     return 'speedtest_query'
   }
@@ -268,6 +280,10 @@ export function detectMultilingualIntent(text) {
   const hasGoogleOrNewsSource = /(google\s+orqali|googledan|гугл|bbc\b|kun\.?uz|gazeta\.?uz|sports\.?uz|internetdan|веб|online|онлайн)/i.test(both)
   const hasNewsPhrase = /(eng\s+so['ʼʻ’`]?ng(?:gi|i)\s+(?:xabar\w*|yangilik\w*|yengilik\w*)|so['ʼʻ’`]?ng(?:gi|i)\s+(?:xabar\w*|yangilik\w*|yengilik\w*)|dolzarb\s+(?:xabar\w*|yangilik\w*)|(?:eng\s+)?muhim\s+(?:xabar\w*|yangilik\w*)|asosiy\s+(?:xabar\w*|yangilik\w*)|top\s*\d+\s*(?:ta)?\s*(?:xabar\w*|yangilik\w*)|bugungi\s+(?:yangilik\w*|yengilik\w*)|dunyo(?:da)?\s+(?:yangilik\w*|nimalar\s+bo['ʼʻ’`]?lyapti|nima\s+gap)|(?:o['ʼʻ’`]?zbekiston|ozbekiston|uzbekiston)(?:da)?\s+nima\s+(?:gap|yangilik)|(?:yangilik\w*|yengilik\w*|yangilila\w*)|(?:siyosat|iqtisod\w*|sport|futbol|fudbol|avto|jahon|dunyo|tibbiyot|ta['ʼʻ’`]?lim|texnolog\w*|moliya|biznes|dollar|turkiya|amerika|rossiya|xitoy|it|ai)\s+xabarlar\w*|latest\s+news|top\s+\d*\s*news|breaking\s+news|свежие\s+новости|последние\s+новости|топ\s*\d*\s*новост|\bновости\b)/i.test(both)
   const hasTelegramSendVerb = /(kontakt\w*|deb\s+yoz|yubor\w*|jo['ʼʻ’`]?nat\w*|saved\s+messages|saqlangan\s+xabar|избранное)/i.test(both)
+  const isOrdinalNewsFollowup = /(?:(?:^|[^\d])[1-6]\s*[-–]?\s*(?:chi|inchi)\s+(?:yangilik|xabar|maqola)|(?:birinchi|ikkinchi|uchinchi|to['ʼʻ’`]?rtinchi|beshinchi|oxirgi)\s+(?:yangilik|xabar|maqola))/iu.test(both)
+  if (isOrdinalNewsFollowup && !hasTelegramSendVerb) {
+    return 'followup'
+  }
   if ((explicitlyNotTelegram && (hasGoogleOrNewsSource || /xabar|yangilik|news|новост/i.test(both))) || (hasNewsPhrase && !hasTelegramSendVerb)) {
     return 'news_search'
   }

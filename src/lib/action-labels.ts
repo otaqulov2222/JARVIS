@@ -75,6 +75,16 @@ const ACTION_LABELS: Record<string, Labels> = {
     cyrl: 'Telegram қўнғироғи',
     en: 'Telegram call',
   },
+  powershell_diag: {
+    uz: 'PowerShell diagnostika',
+    cyrl: 'PowerShell диагностика',
+    en: 'PowerShell diagnostic',
+  },
+  powershell_run_approved: {
+    uz: 'PowerShell buyrug‘i (tasdiqlangan)',
+    cyrl: 'PowerShell буйруғи (тасдиқланган)',
+    en: 'PowerShell command (approved)',
+  },
   telegram_check_inbox: {
     uz: 'Telegram bildirishnomalarini tekshirish',
     cyrl: 'Telegram билдиришномаларини текшириш',

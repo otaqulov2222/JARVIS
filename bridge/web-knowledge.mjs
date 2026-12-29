@@ -13,12 +13,17 @@
  *   - Returns verified/empty honestly — NEVER fabricates facts or dates.
  */
 
+import { normalizeUzbekNewsText } from './web-news.mjs'
+
 export const ALLOWED_KNOWLEDGE_HOSTS = new Set([
   'uz.wikipedia.org',
   'ru.wikipedia.org',
   'en.wikipedia.org',
   'api.duckduckgo.com',
   'news.google.com',
+  'kun.uz',
+  'www.gazeta.uz',
+  'feeds.bbci.co.uk',
 ])
 
 const UA = 'JARVIS-Personal-Assistant/1.0'
@@ -66,10 +71,81 @@ export function daysUntilNewYear(now = new Date()) {
  * Decide whether a general conversational turn should automatically fetch live web facts
  * before asking the LLM — preventing hallucinated dates, names, history, and stats.
  */
+/**
+ * Detect requested answer depth/style from Uzbek, Russian, or English follow-ups.
+ * Returns 'detailed' | 'short' | 'simple' | 'bullets' | null.
+ */
+export function detectResponseStyle(text) {
+  const s = String(text ?? '').replace(/[‘’ʻʼ`ʹ]/g, "'").toLowerCase().trim()
+  if (!s) return null
+  if (/(?:ro'yxat\s+qilib|bandma[-\s]*band|punkt\w*\s+bilan|asosiy\s+nuqta\w*|spiskom|списком|bullet\s*points?)/i.test(s)) {
+    return 'bullets'
+  }
+  if (/(?:oddiy\s+tilda|sodda\s+tilda|oson\s+qilib|tushunarli\s+qilib|простыми\s+словами|simple\s+terms|eli5)/i.test(s)) {
+    return 'simple'
+  }
+  if (/(?:qisqaroq|qisqa\s+(?:qilib|javob|ayt|tushuntir|yoz)|lo'nda|bir\s+gapda|1[-\s]*2\s*gap|2\s*ta\s*gap|xulosa\s+qilib|короче|кратко|brief(?:ly)?|short(?:er)?|tl;?dr)/i.test(s)) {
+    return 'short'
+  }
+  if (/(?:to'liqroq|toliqroq|to'liq\s+(?:ayt|tushuntir|yoz|ber|o'qi|ma'lumot)|toliq\s+(?:ayt|tushuntir|yoz|ber|o'qi)|batafsilroq|batafsil|kengroq|chuqurroq|ko'proq\s+(?:ma'lumot|ayt|tushuntir)|yana\s+ma'lumot|подробнее|развернуто|more\s+detail|in\s+detail|elaborate)/i.test(s)) {
+    return 'detailed'
+  }
+  return null
+}
+
+export function buildResponseStyleInstruction(style, lang = 'uz-Latn') {
+  if (!style) return ''
+  if (lang === 'en') {
+    if (style === 'detailed') return 'Style: Give a thorough, well-structured answer covering background, verified facts, reactions/timeline, and sources. Do not pad or invent facts.'
+    if (style === 'short') return 'Style: Strictly 2-3 concise sentences with the core verified fact and source.'
+    if (style === 'simple') return 'Style: Explain in very plain, everyday language without jargon.'
+    if (style === 'bullets') return 'Style: Present key verified facts as concise numbered bullet points with source.'
+  }
+  if (lang === 'ru') {
+    if (style === 'detailed') return 'Стиль: дайте подробный, структурированный ответ с фактами, контекстом и источниками. Ничего не выдумывайте.'
+    if (style === 'short') return 'Стиль: строго 2-3 коротких предложения с главным проверенным фактом и источником.'
+    if (style === 'simple') return 'Стиль: объясните простым, понятным языком без сложных терминов.'
+    if (style === 'bullets') return 'Стиль: изложите ключевые факты кратким списком с указанием источника.'
+  }
+  if (style === 'detailed') return "Uslub: TO'LIQROQ va chuqur, tartibli javob bering — asosiy sabab, voqea tafsilotlari, tomonlarning munosabati/xulosasi va manbalarni ko'rsating. Hech qanday tasdiqlanmagan narsa to'qimang."
+  if (style === 'short') return "Uslub: QAT'IY QISQA (2-3 ta ixcham gapda) eng asosiy tasdiqlangan faktni va manbani ayting."
+  if (style === 'simple') return "Uslub: juda ODDIY, sodda, kundalik o'zbek tilida, murakkab atamalarsiz tushuntiring."
+  if (style === 'bullets') return "Uslub: eng muhim tasdiqlangan faktlarni qisqa raqamlangan ro'yxat qilib, manbasi bilan bering."
+  return ''
+}
+
+/**
+ * Resolve ordinal news reference ("3-chi yangilik", "uchinchisi haqida", "ikkinchisini", "oxirgisi")
+ * into a 0-based index inside `lastNewsItems`, or -1 if not an ordinal reference.
+ */
+export function extractNewsItemIndex(text, totalItems = 0) {
+  if (!totalItems || totalItems <= 0) return -1
+  const s = String(text ?? '').replace(/[‘’ʻʼ`ʹ]/g, "'").toLowerCase()
+  const hasNewsOrOrdinalContext = /(?:yangilik|xabar|maqola|punkt|band|chisi|inchisi|sini|haqida|batafsil|to'liq|toliq|qisqa|tushuntir|o'qi|news|item|перв|втор|трет|четверт|пят|последн)/i.test(s)
+  if (!hasNewsOrOrdinalContext) return -1
+  if (/(?:oxirgi(?:si|sini)?|so'nggi(?:si|sini)?|last\s+(?:one|news)|последн)/i.test(s)) return totalItems - 1
+  const numM = /(?:^|[^\d])([1-6])\s*(?:[-–]?\s*(?:chi|inchi|si|sini|ta|yangilik|xabar|maqola|band|punkt)|st|nd|rd|th)(?=$|[^\p{L}\d])/iu.exec(s)
+  if (numM) {
+    const idx = Number(numM[1]) - 1
+    return idx >= 0 && idx < totalItems ? idx : -1
+  }
+  const map = [
+    [/(?:^|[^\p{L}])(birinchi(?:si|sini)?|first|перв\w*)(?=$|[^\p{L}])/iu, 0],
+    [/(?:^|[^\p{L}])(ikkinchi(?:si|sini)?|second|втор\w*)(?=$|[^\p{L}])/iu, 1],
+    [/(?:^|[^\p{L}])(uchinchi(?:si|sini)?|third|трет\w*)(?=$|[^\p{L}])/iu, 2],
+    [/(?:^|[^\p{L}])(to'rtinchi(?:si|sini)?|tortinchi(?:si|sini)?|fourth|четверт\w*)(?=$|[^\p{L}])/iu, 3],
+    [/(?:^|[^\p{L}])(beshinchi(?:si|sini)?|fifth|пят\w*)(?=$|[^\p{L}])/iu, 4],
+  ]
+  for (const [re, idx] of map) {
+    if (re.test(s) && idx < totalItems) return idx
+  }
+  return -1
+}
+
 export function shouldAutoGroundQuery(text, intent = 'conversation') {
   if (intent !== 'conversation') return false
   const s = String(text ?? '').replace(/[‘’ʻʼ`ʹ]/g, "'").trim()
-  if (s.length < 6 || s.length > 260) return false
+  if (s.length < 4 || s.length > 260) return false
   // Skip bare greetings, pure confirmations, and personal-identity/wellbeing small talk
   if (/^\s*(?:salom|assalomu|hi|hello|hey|привет|rahmat|thanks|спасибо|ha|xa|yo'q|ok|mayli|xo'p|yaxshi|zo'r|ajoyib|tushunarli|men\s+kimman|qalaysan|qandaysan|qandaysiz|ishlar\s+qalay|ahvoling|tinchmisan)(?:[,\s]+(?:do'stim|jarvis|boshliq|aka|uka|brat|og'ayni|bro|boss|sir))*[\s!.,?]*$/iu.test(s)) {
     return false
@@ -83,7 +159,7 @@ export function shouldAutoGroundQuery(text, intent = 'conversation') {
     return false
   }
   return /[?؟]/.test(s) ||
-    /(?:tarix\w*|qachon|qayerda|qaysi\s+yil|nech(?:a|i|inchi)\s+yil|kim\s+(?:edi|bo['ʼʻ’`]?lgan|yarat|ixtiro|kashf)|nima\s+uchun|nega|farqi|haqida|tushuntir|ma['ʼʻ’`]?lumot|fakt\w*|ta['ʼʻ’`]?rif|qanday\s+(?:kun|ishlaydi|paydo)|poytaxti|aholisi|maydoni|balandligi|uzunligi|202\d|19\d\d|18\d\d|bugungi\s+kun|who\s+is|who\s+was|when\s+did|when\s+was|where\s+is|what\s+is|what\s+happened|history\s+of|explain|кто\s+|что\s+такое|когда\s+|где\s+|почему\s+|история\s+)/iu.test(s)
+    /(?:tarix\w*|qachon|qayerda|qaysi\s+yil|nech(?:a|i|inchi)\s+yil|kim\s+(?:edi|bo['ʼʻ’`]?lgan|yarat|ixtiro|kashf)|n[i]?ma\s+uchun|n[i]?ma\s+sabab\w*|n[i]?maga|nega|sababi\b|n[i]?ma\s+bo['ʼʻ’`]?ldi|keyin\s+n[i]?ma|hozirgi\s+holat|rasmiy\s+bayonot|farqi|haqida|batafsil\w*|to'liqroq|toliqroq|kengroq|chuqurroq|tushuntir|ma['ʼʻ’`]?lumot|fakt\w*|ta['ʼʻ’`]?rif|qanday\s+(?:kun|ishlaydi|paydo)|zarba|hujum|bayonot|voqea|hodisa|poytaxti|aholisi|maydoni|balandligi|uzunligi|202\d|19\d\d|18\d\d|bugungi\s+kun|who\s+is|who\s+was|why\s+(?:did|has|is|was|are)|when\s+did|when\s+was|where\s+is|what\s+is|what\s+happened|history\s+of|explain|кто\s+|что\s+такое|когда\s+|где\s+|почему\s+|история\s+)/iu.test(s)
 }
 
 /**
@@ -225,13 +301,174 @@ async function searchDuckDuckGoInstant(query, { fetchFn, signal }) {
   }
 }
 
+const UZ_NEWS_TERM_EN = {
+  aqsh: 'US',
+  amerika: 'US',
+  kuba: 'Cuba',
+  kubaga: 'Cuba',
+  rossiya: 'Russia',
+  ukraina: 'Ukraine',
+  isroil: 'Israel',
+  eron: 'Iran',
+  turkiya: 'Turkey',
+  xitoy: 'China',
+  fransiya: 'France',
+  germaniya: 'Germany',
+  britaniya: 'UK',
+  angliya: 'UK',
+  yaponiya: 'Japan',
+  koreya: 'Korea',
+  hindiston: 'India',
+  pokiston: 'Pakistan',
+  falastin: 'Palestine',
+  gazo: 'Gaza',
+  livan: 'Lebanon',
+  suriya: 'Syria',
+  venezuela: 'Venezuela',
+  meksika: 'Mexico',
+  kanada: 'Canada',
+  braziliya: 'Brazil',
+  qozogiston: 'Kazakhstan',
+  ozbekiston: 'Uzbekistan',
+  qirgiziston: 'Kyrgyzstan',
+  tojikiston: 'Tajikistan',
+  tramp: 'Trump',
+  trump: 'Trump',
+  putin: 'Putin',
+  zelenskiy: 'Zelensky',
+  makron: 'Macron',
+  zarba: 'strike',
+  hujum: 'attack',
+  urush: 'war',
+  tinchlik: 'peace',
+  sulh: 'ceasefire',
+  muzokara: 'talks',
+  zilzila: 'earthquake',
+  saylov: 'election',
+  bmt: 'UN',
+  nato: 'NATO',
+  yevropa: 'EU',
+  shaxmat: 'chess',
+  futbol: 'football',
+  boks: 'boxing',
+  neft: 'oil',
+  gaz: 'gas',
+  oltin: 'gold',
+  dollar: 'dollar',
+  tarif: 'tariff',
+  boj: 'tariff',
+  sanksiya: 'sanctions',
+  kripto: 'crypto',
+  bitkoin: 'bitcoin',
+}
+
+const UZ_QUERY_FILLERS = new Set([
+  'nma', 'nima', 'nmaga', 'nimaga', 'nega', 'sababdan', 'sababi', 'uchun', 'qanday', 'qaysi',
+  'qachon', 'qayerda', 'berdi', 'qildi', 'boldi', 'bolgan', 'haqida', 'batafsil', 'aytib', 'ber',
+  'bormi', 'ekan', 'deb', 'bilan', 'uchun', 'bu', 'shu', 'osha', 'kuni', 'bugun', 'kecha',
+])
+
+function extractQueryKeywords(query) {
+  return String(query ?? '')
+    .toLowerCase()
+    .replace(/[‘’ʻʼ`ʹ']/g, '')
+    .replace(/[^a-z0-9а-яёўқғҳ\s]+/gi, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !UZ_QUERY_FILLERS.has(w))
+}
+
+function buildEnglishNewsQuery(query) {
+  const tokens = extractQueryKeywords(query)
+  const out = []
+  let translatedCount = 0
+  for (const t of tokens) {
+    // Direct match or stripped Uzbek dative/genitive/locative suffix (-ga, -da, -dan, -ni, -ning)
+    const stem = t.replace(/(?:ning|dan|ga|da|ni|lar)$/, '')
+    if (UZ_NEWS_TERM_EN[t]) {
+      out.push(UZ_NEWS_TERM_EN[t])
+      translatedCount++
+    } else if (stem.length >= 3 && UZ_NEWS_TERM_EN[stem]) {
+      out.push(UZ_NEWS_TERM_EN[stem])
+      translatedCount++
+    } else if (/^[a-z0-9]+$/i.test(t)) {
+      out.push(t)
+    }
+  }
+  return translatedCount > 0 ? [...new Set(out)].slice(0, 5).join(' ') : ''
+}
+
+async function searchGoogleNewsRss(query, { fetchFn, signal, limit = 3 }) {
+  const enQ = buildEnglishNewsQuery(query)
+  const rawTokens = extractQueryKeywords(query)
+  const qUse = enQ || (rawTokens.length >= 2 ? rawTokens.slice(0, 5).join(' ') : '')
+  if (!qUse) return []
+  const hl = enQ ? 'en-US&gl=US&ceid=US:en' : 'ru&gl=RU&ceid=RU:ru'
+  const url = `https://news.google.com/rss/search?q=${encodeURIComponent(qUse)}&hl=${hl}`
+  if (!isAllowedKnowledgeUrl(url)) return []
+  try {
+    const r = await fetchFn(url, { method: 'GET', headers: { 'User-Agent': UA, Accept: 'application/rss+xml, text/xml, */*' }, signal })
+    if (!r.ok) return []
+    const xml = await r.text()
+    const out = []
+    for (const m of xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi)) {
+      const block = m[1]
+      const title = stripTags((/<title[^>]*>([\s\S]*?)<\/title>/i.exec(block)?.[1] ?? '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1'))
+      const source = stripTags((/<source[^>]*>([\s\S]*?)<\/source>/i.exec(block)?.[1] ?? '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')) || 'Google News'
+      const pubDate = stripTags(/<pubDate[^>]*>([\s\S]*?)<\/pubDate>/i.exec(block)?.[1] ?? '')
+      if (!title) continue
+      out.push({
+        title: title.slice(0, 140),
+        summary: pubDate ? `${pubDate.slice(0, 22)} — ${title}`.slice(0, 220) : title.slice(0, 220),
+        source,
+        url: '',
+      })
+      if (out.length >= limit) break
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+async function searchKunUzRssMatches(query, { fetchFn, signal, limit = 2 }) {
+  const tokens = extractQueryKeywords(query).map((t) => t.replace(/(?:ning|dan|ga|da|ni)$/, '')).filter((t) => t.length >= 3)
+  if (tokens.length < 2) return []
+  const url = 'https://kun.uz/uz/news/rss'
+  if (!isAllowedKnowledgeUrl(url)) return []
+  try {
+    const r = await fetchFn(url, { method: 'GET', headers: { 'User-Agent': UA, Accept: 'application/rss+xml, text/xml, */*' }, signal })
+    if (!r.ok) return []
+    const xml = await r.text()
+    const hits = []
+    for (const m of xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi)) {
+      const block = m[1]
+      const rawTitle = normalizeUzbekNewsText(stripTags((/<title[^>]*>([\s\S]*?)<\/title>/i.exec(block)?.[1] ?? '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')))
+      const rawDesc = normalizeUzbekNewsText(stripTags((/<description[^>]*>([\s\S]*?)<\/description>/i.exec(block)?.[1] ?? '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')))
+      const link = stripTags((/<link[^>]*>([\s\S]*?)<\/link>/i.exec(block)?.[1] ?? '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')).trim()
+      const hay = `${rawTitle} ${rawDesc}`.toLowerCase()
+      let score = 0
+      for (const tk of tokens) {
+        if (hay.includes(tk)) score++
+      }
+      if (score >= 2) {
+        hits.push({ score, title: rawTitle.slice(0, 140), summary: rawDesc.slice(0, 320) || rawTitle, source: 'Kun.uz', url: link })
+      }
+    }
+    hits.sort((a, b) => b.score - a.score)
+    return hits.slice(0, limit).map(({ title, summary, source, url: u }) => ({ title, summary, source, url: u }))
+  } catch {
+    return []
+  }
+}
+
 /**
- * General live web knowledge search across Uzbek/English Wikipedia + DuckDuckGo Instant Answer.
+ * General live web knowledge search across Uzbek/English Wikipedia + DuckDuckGo Instant Answer
+ * + Kun.uz RSS & Google News RSS for breaking current events.
  * Runs in parallel with a tight timeout so conversational latency stays fast.
  */
 export async function searchWebKnowledge({
   query,
-  maxResults = 5,
+  maxResults = 6,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   signal,
   fetchFn = fetch,
@@ -243,6 +480,8 @@ export async function searchWebKnowledge({
   const sig = makeSignal(timeoutMs, signal)
   const isCyr = /[А-Яа-яЁё]/.test(cleanQ)
   const tasks = [
+    searchKunUzRssMatches(cleanQ, { fetchFn, signal: sig, limit: 2 }),
+    searchGoogleNewsRss(cleanQ, { fetchFn, signal: sig, limit: 3 }),
     searchWikipediaLang('uz', cleanQ, { fetchFn, signal: sig, limit: 2 }),
     searchWikipediaLang(isCyr ? 'ru' : 'en', cleanQ, { fetchFn, signal: sig, limit: 2 }),
     searchDuckDuckGoInstant(cleanQ, { fetchFn, signal: sig }),

@@ -124,6 +124,18 @@ export class ApprovalEngine {
       return result
     }
 
+    // Two-step owner preview-and-confirm custom PowerShell command (global ALLOW_WRITES remains false!).
+    if (policyTier === 'POWERSHELL_APPROVED' && ownerConfirmed === true && risk !== 'high') {
+      const result = {
+        approved: true,
+        decision: 'powershell_owner_confirmed',
+        policyTier,
+        reason: 'Owner explicitly confirmed exact PowerShell command in conversation.',
+      }
+      this._recordAudit({ tool, risk, policyTier, argsPreview: safeArgs, decision: result.decision })
+      return result
+    }
+
     // Hard block: write-class / high-risk destructive actions are refused when ALLOW_WRITES=false.
     if (risk === 'high' && !allowWrites) {
       const result = {

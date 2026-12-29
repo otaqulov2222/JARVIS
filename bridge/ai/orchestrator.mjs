@@ -19,12 +19,20 @@ import { extractBareRecipientReply } from '../language/slot-extractor.mjs'
 import { buildUzbekSystemPrompt } from '../language/uzbek-prompt.mjs'
 import { toSpokenUzbek } from '../language/uzbek-tts-lexicon.mjs'
 import { extractWeatherCity } from '../web-weather.mjs'
-import { extractNewsTopic } from '../web-news.mjs'
+import { extractNewsTopic, fetchNewsArticleExtract } from '../web-news.mjs'
 import { detectFootballLeague, detectFootballTeam } from '../web-football.mjs'
 import { parseCurrencyQuery } from '../web-currency.mjs'
-import { formatKnowledgeContextBlock, shouldAutoGroundQuery, daysUntilNewYear } from '../web-knowledge.mjs'
+import {
+  buildResponseStyleInstruction,
+  daysUntilNewYear,
+  detectResponseStyle,
+  extractNewsItemIndex,
+  formatKnowledgeContextBlock,
+  shouldAutoGroundQuery,
+} from '../web-knowledge.mjs'
 import { extractTelegramChatOpenQuery } from '../windows/telegram-open-chat.mjs'
 import { extractTelegramCallRequest } from '../windows/telegram-call.mjs'
+import { buildSafeDiagnosticScript, checkHardBlockedCommand, extractPowerShellCommand } from '../windows/powershell-exec.mjs'
 import { formatTelegramInboxUz } from '../windows/telegram-inbox.mjs'
 import { listTelegramContactsMtproto } from '../telegram/telegram-mtproto.mjs'
 
@@ -82,7 +90,7 @@ const TOOL_FREE_INTENTS = new Set([
  * Detect leaked textual tool-call markup (XML <tool_call>/<function=...> OR raw JSON tool payloads)
  * so internal tool invocations NEVER appear as plain assistant messages in the UI.
  */
-const INTERNAL_TOOL_NAME_RE = /\b(?:browser_close|browser_media_control|youtube_search_and_play|youtube_stop_playback|open_approved_url|telegram_send_message|telegram_delete_message|telegram_edit_message|telegram_prepare_message|telegram_call|gmail_read_inbox|gmail_read_message|gmail_send_email|gmail_mark_read|close_approved_app|open_approved_app|web_currency|web_speedtest|web_football|web_weather|web_news_search|create_and_open_document|win_[a-z_]+|workspace_[a-z_]+)\b/gi
+const INTERNAL_TOOL_NAME_RE = /\b(?:browser_close|browser_media_control|youtube_search_and_play|youtube_stop_playback|open_approved_url|telegram_send_message|telegram_delete_message|telegram_edit_message|telegram_prepare_message|telegram_call|powershell_diag|powershell_run_approved|gmail_read_inbox|gmail_read_message|gmail_send_email|gmail_mark_read|close_approved_app|open_approved_app|web_currency|web_speedtest|web_football|web_weather|web_news_search|create_and_open_document|win_[a-z_]+|workspace_[a-z_]+)\b/gi
 
 /** Strip internal tool names, PowerShell stack traces, temp .ps1 paths, COM exceptions, and raw JSON. */
 export function sanitizeUserFacingMessage(text = '') {
@@ -152,7 +160,7 @@ export function extractSafeReadOnlyToolCall(text = '') {
 export function detectTextualToolCallMarkup(text = '') {
   const s = String(text ?? '')
   if (/<\s*\/?\s*tool_call\b|<\s*function\s*=|<\s*parameter\s*=/i.test(s)) return true
-  if (/\{\s*"(?:tool|tool_name|function|name)"\s*:\s*"(?:system|shell|bash|cmd|powershell|telegram_send_message|telegram_delete_message|telegram_edit_message|telegram_prepare_message|telegram_call|gmail_read_inbox|gmail_read_message|gmail_send_email|gmail_mark_read|open_approved_app|close_approved_app|open_approved_url|browser_close|browser_media_control|youtube_search_and_play|youtube_stop_playback|web_currency|web_speedtest|web_football|web_weather|web_news_search|create_and_open_document|win_[a-z_]+|workspace_[a-z_]+|system_info)"/i.test(s)) {
+  if (/\{\s*"(?:tool|tool_name|function|name)"\s*:\s*"(?:system|shell|bash|cmd|powershell|telegram_send_message|telegram_delete_message|telegram_edit_message|telegram_prepare_message|telegram_call|powershell_diag|powershell_run_approved|gmail_read_inbox|gmail_read_message|gmail_send_email|gmail_mark_read|open_approved_app|close_approved_app|open_approved_url|browser_close|browser_media_control|youtube_search_and_play|youtube_stop_playback|web_currency|web_speedtest|web_football|web_weather|web_news_search|create_and_open_document|win_[a-z_]+|workspace_[a-z_]+|system_info)"/i.test(s)) {
     return true
   }
   if (/"cmd"\s*:\s*"[^"]*(?:taskkill|rm\s+-rf|del\s+\/|shutdown)/i.test(s)) {
@@ -1143,7 +1151,7 @@ export class AgentOrchestrator {
             : 'Kimga qo‘ng‘iroq qilay? Kontakt nomini ayting.',
           spokenText: 'Kimga qongiroq qilay, boshliq?',
           tools: [],
-          taskState: TASK_STATES.CLARIFICATION_NEEDED,
+          taskState: TASK_STATES.PENDING,
           verified: false,
         }
       }
@@ -1471,8 +1479,115 @@ export class AgentOrchestrator {
       }
     }
 
-    // 0e1s. Real live internet speed measurement (ping ms, download Mbps, upload Mbps via Cloudflare).
-    if (intent === 'speedtest_query' && this.toolRegistry) {
+    // 0e1p. Pending custom PowerShell one-shot owner confirmation / cancellation (NEVER runs silently!).
+    const pendingPs = this.memory?.projectContext?.pendingPowerShellCmd ?? null
+    if (pendingPs && pendingPs.command && (Date.now() - (pendingPs.at ?? 0) < 90_000) && this.toolRegistry) {
+      const lowerReply = String(langTurn.rawTranscript ?? '').toLowerCase().trim()
+      if (/^(?:ha|xa|ha\s+bajar|tasdiqlayman|bajar|ishga\s+tushir|run(?:\s+it)?|yes|confirm|да|выполни)[\s!.]*$/iu.test(lowerReply)) {
+        this.memory.setProjectContext?.('pendingPowerShellCmd', null)
+        onEvent?.({ type: 'tool', name: 'powershell_run_approved' })
+        const outcome = await this.toolRegistry.execute(
+          'powershell_run_approved',
+          { command: pendingPs.command },
+          { signal, ownerConfirmedPowerShell: true },
+        )
+        const d = outcome?.data ?? {}
+        if (outcome?.ok) {
+          const outText = String(d.output ?? '').trim().slice(0, 3500) || '(bo‘sh natija)'
+          return {
+            text: `PowerShell natijasi (\`${pendingPs.command}\`):\n\`\`\`\n${outText}\n\`\`\``,
+            spokenText: 'PowerShell buyrug‘i bajarildi. Natija ekranda, boshliq.',
+            tools: ['powershell_run_approved'],
+            taskState: TASK_STATES.COMPLETED,
+            verified: true,
+          }
+        }
+        const safeErr = sanitizeUserFacingMessage(outcome?.error || d.error || 'PowerShell buyrug‘i bajarilmadi.')
+        return {
+          text: `PowerShell xatosi (\`${pendingPs.command}\`): ${safeErr}`,
+          spokenText: 'PowerShell buyrug‘ida xatolik yuz berdi.',
+          tools: ['powershell_run_approved'],
+          taskState: TASK_STATES.FAILED,
+          verified: false,
+          error: safeErr,
+        }
+      }
+      if (/^(?:yo['ʼʻ’`]?q|bekor|bekor\s+qil|to['ʼʻ’`]?xtat|cancel|no|нет|отмена)[\s!.]*$/iu.test(lowerReply)) {
+        this.memory.setProjectContext?.('pendingPowerShellCmd', null)
+        return {
+          text: 'PowerShell buyrug‘i bekor qilindi.',
+          spokenText: 'Bekor qilindi, boshliq.',
+          tools: [],
+          taskState: TASK_STATES.COMPLETED,
+          verified: true,
+        }
+      }
+    }
+
+    // 0e1p2. Explicit PowerShell diagnostic (Tier 1 immediate) or custom command (Tier 2 asks exact confirmation!).
+    if (intent === 'powershell_exec_query' && this.toolRegistry) {
+      const cmd = extractPowerShellCommand(langTurn.rawTranscript ?? '')
+      if (cmd) {
+        const block = checkHardBlockedCommand(cmd)
+        if (block.blocked) {
+          return {
+            text: `Xavfsizlik sababli bloklandi: ${block.reason}`,
+            spokenText: 'Bu buyruq xavfsizlik sababli bloklandi.',
+            tools: [],
+            taskState: TASK_STATES.FAILED,
+            verified: false,
+            error: block.reason,
+          }
+        }
+        const diagCheck = buildSafeDiagnosticScript(cmd)
+        if (diagCheck.allowed) {
+          onEvent?.({ type: 'tool', name: 'powershell_diag' })
+          const outcome = await this.toolRegistry.execute('powershell_diag', { command: cmd }, { signal })
+          const d = outcome?.data ?? {}
+          if (outcome?.ok) {
+            const outText = String(d.output ?? '').trim().slice(0, 3500) || '(bo‘sh natija)'
+            return {
+              text: `PowerShell natijasi (\`${d.command || cmd}\`):\n\`\`\`\n${outText}\n\`\`\``,
+              spokenText: 'PowerShell tekshiruvi tugadi. Natija ekranda, boshliq.',
+              tools: ['powershell_diag'],
+              taskState: TASK_STATES.COMPLETED,
+              verified: true,
+            }
+          }
+          const safeErr = sanitizeUserFacingMessage(outcome?.error || d.error || 'PowerShell tekshiruvi bajarilmadi.')
+          return {
+            text: safeErr,
+            spokenText: 'PowerShell tekshiruvida xatolik yuz berdi.',
+            tools: ['powershell_diag'],
+            taskState: TASK_STATES.FAILED,
+            verified: false,
+            error: safeErr,
+          }
+        }
+        // Tier 2: save pending command and ask explicit confirmation showing the EXACT command!
+        this.memory.setProjectContext?.('pendingPowerShellCmd', { command: cmd, at: Date.now() })
+        return {
+          text: `Ushbu PowerShell buyrug‘ini bajaraymi?\n\`${cmd}\`\nTasdiqlash uchun **"Ha, bajar"** deb yozing yoki ayting (bekor qilish uchun **"Bekor"**).`,
+          spokenText: 'Bu maxsus PowerShell buyrug‘i. Bajarishdan oldin tasdiqlang, boshliq.',
+          tools: [],
+          taskState: TASK_STATES.PENDING,
+          verified: false,
+        }
+      }
+    }
+
+    // 0e1s. Real live internet speed / connectivity check (ping ms, download Mbps, upload Mbps via Cloudflare).
+    // Also catches referential follow-ups like "tekshir shuni" right after an internet/Test-NetConnection turn!
+    const rawTrimLower = String(langTurn.rawTranscript ?? '').toLowerCase().trim()
+    const isNetCheckFollowup = (() => {
+      if (!/^(?:tekshir\s+shuni|shuni\s+tekshir|o['ʼʻ’`]?zing\s+tekshir|bajar\s+shuni|shuni\s+bajar|tekshirib\s+ber)[\s!.]*$/iu.test(rawTrimLower)) {
+        return false
+      }
+      const msgs = this.memory.getMessages?.() ?? []
+      const recent = msgs.slice(-3).map((m) => String(m.content ?? '')).join(' ')
+      return /(?:internet|test-netconnection|tarmoq|ping|ulanish|speedtest)/i.test(recent)
+    })()
+    if ((intent === 'speedtest_query' || isNetCheckFollowup) && this.toolRegistry) {
       onEvent?.({ type: 'tool', name: 'web_speedtest' })
       const outcome = await this.toolRegistry.execute('web_speedtest', {}, { signal })
       const d = outcome?.data ?? {}
@@ -1769,6 +1884,16 @@ export class AgentOrchestrator {
             : `${idx + 1}. ${it.title}${meta}`
         })
         const text = [header, ...lines].join('\n')
+        this.memory.setProjectContext?.(
+          'lastNewsItems',
+          items.slice(0, 6).map((it) => ({
+            title: String(it.title ?? ''),
+            summary: String(it.summary ?? ''),
+            link: String(it.link || it.url || ''),
+            source: String(it.source || d.source || ''),
+            publishedLabel: String(it.publishedLabel || ''),
+          })),
+        )
         const spokenText = isEn
           ? `Here are the top ${items.length} headlines.`
           : isRu
@@ -1944,7 +2069,9 @@ export class AgentOrchestrator {
       const lowerRaw = String(langTurn.rawTranscript ?? '').toLowerCase()
       const msgs = this.memory.getMessages?.() ?? []
       const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant' && m.content?.trim())
-      if (lastAssistant && /(qisqaroq|qisqa\s+qilib|shorter)/i.test(lowerRaw)) {
+      const prevG = this.memory?.projectContext?.lastGroundedContext ?? null
+      const hasFreshGrounded = Boolean(prevG?.block && (Date.now() - (prevG.at ?? 0) < 30 * 60 * 1000))
+      if (!hasFreshGrounded && lastAssistant && /(qisqaroq|qisqa\s+qilib|shorter)/i.test(lowerRaw)) {
         const firstSentence = lastAssistant.content.trim().split(/(?<=[.!?])\s+/)[0] || lastAssistant.content.trim().slice(0, 140)
         return {
           text: isEn ? `In short: ${firstSentence}` : isRu ? `Коротко: ${firstSentence}` : `Qisqacha: ${firstSentence}`,
@@ -2768,24 +2895,105 @@ export class AgentOrchestrator {
           model: activeModel,
         })
       } else {
-        // Auto web-grounding: for ANY factual/history/date/knowledge question, fetch verified
-        // internet facts (Wikipedia UZ/EN/RU + DuckDuckGo) BEFORE calling the LLM so free models
-        // never hallucinate fake dates, anniversaries, names, or statistics!
+        // Auto web-grounding & smart follow-up engine:
+        //   1. Detects depth/style controls ("to'liqroq", "batafsilroq", "qisqa qilib", "oddiy tilda", "ro'yxat qilib").
+        //   2. Resolves numbered news follow-ups ("3-chi yangilik haqida batafsil", "ikkinchisini qisqa qilib").
+        //   3. Matches topic overlap against recently shown news items (fetches FULL Kun.uz/Gazeta.uz article!).
+        //   4. Reuses `lastGroundedContext` (0 ms!) when user asks to expand/shorten/simplify the previous topic.
+        //   5. Searches live Kun.uz RSS + Google News RSS (EN/RU) + Wikipedia (UZ/EN/RU) + DuckDuckGo in parallel.
         let groundedBlock = ''
-        if (this.toolRegistry && shouldAutoGroundQuery(langTurn.rawTranscript || userText, intent)) {
-          try {
-            const gRes = await this.toolRegistry.execute(
-              'web_search_knowledge',
-              { query: langTurn.rawTranscript || userText },
-              { signal },
-            )
-            if (gRes?.ok && gRes?.verified && gRes.data?.facts?.length) {
-              groundedBlock = formatKnowledgeContextBlock(gRes.data)
-              invokedTools.push('web_search_knowledge')
-              verifiedOutcome = true
-              onEvent?.({ type: 'tool', name: 'web_search_knowledge' })
+        const qText = langTurn.rawTranscript || userText
+        const responseStyle = detectResponseStyle(qText)
+        const styleDirective = buildResponseStyleInstruction(responseStyle, langTurn.outputLanguage)
+        const shouldGround = Boolean(this.toolRegistry && shouldAutoGroundQuery(qText, intent))
+        const lastNews = Array.isArray(this.memory?.projectContext?.lastNewsItems)
+          ? this.memory.projectContext.lastNewsItems
+          : []
+        const prevGround = this.memory?.projectContext?.lastGroundedContext ?? null
+        const prevGroundFresh = Boolean(prevGround && prevGround.block && (Date.now() - (prevGround.at ?? 0) < 30 * 60 * 1000))
+
+        const qStemTokens = String(qText ?? '')
+          .toLowerCase()
+          .replace(/[‘’ʻʼ`ʹ']/g, '')
+          .replace(/[^a-z0-9а-яёўқғҳ\s]+/gi, ' ')
+          .split(/\s+/)
+          .map((w) => w.replace(/(?:ning|dan|ga|da|ni|lar)$/, ''))
+          .filter((w) => w.length >= 4 && !/^(?:nima|nmaga|nega|sabab|uchun|qanday|qaysi|haqida|batafsil|batafsilroq|toliq|toliqroq|kengroq|chuqurroq|qisqa|qisqaroq|qilib|oddiy|tilda|sodda|royxat|tushuntir|berdi|qildi|boldi|bolgan|aytib|yangilik|xabar|maqola|davom|buni|shuni)$/.test(w))
+
+        const ordinalIdx = extractNewsItemIndex(qText, lastNews.length)
+        let matchedNews = ordinalIdx >= 0 ? lastNews[ordinalIdx] : null
+        let bestNewsScore = matchedNews ? 99 : 0
+        if (!matchedNews && qStemTokens.length > 0) {
+          for (const item of lastNews) {
+            const hay = `${item.title} ${item.summary}`.toLowerCase()
+            let score = 0
+            for (const tk of qStemTokens) {
+              if (hay.includes(tk)) score++
             }
-          } catch { /* non-fatal: proceed honestly without inventing facts */ }
+            if (score > bestNewsScore) {
+              bestNewsScore = score
+              matchedNews = item
+            }
+          }
+        }
+        const hasArticleFollowup = Boolean(matchedNews && bestNewsScore >= (intent === 'followup' ? 1 : 2))
+        const isPureStyleFollowup = Boolean(
+          prevGroundFresh &&
+          !hasArticleFollowup &&
+          qStemTokens.length === 0 &&
+          (intent === 'followup' || responseStyle !== null),
+        )
+
+        if (isPureStyleFollowup) {
+          groundedBlock = styleDirective ? `${prevGround.block}\n\n${styleDirective}` : prevGround.block
+          verifiedOutcome = true
+        } else if (hasArticleFollowup || shouldGround) {
+          const searchQ = hasArticleFollowup && ordinalIdx >= 0 ? matchedNews.title : qText
+          const parts = []
+          const [articleOut, gOut] = await Promise.allSettled([
+            hasArticleFollowup && matchedNews.link
+              ? fetchNewsArticleExtract(matchedNews.link, { signal })
+              : Promise.resolve(null),
+            shouldGround || hasArticleFollowup
+              ? this.toolRegistry.execute('web_search_knowledge', { query: searchQ }, { signal })
+              : Promise.resolve(null),
+          ])
+          if (hasArticleFollowup) {
+            const art = articleOut.status === 'fulfilled' ? articleOut.value : null
+            if (art?.ok && art?.text) {
+              parts.push(
+                `[SO'NGGI_YANGILIK_MAQOLASI — ${matchedNews.source || 'Kun.uz'}: "${matchedNews.title}"]\n${art.text}\n[/SO'NGGI_YANGILIK_MAQOLASI]`,
+              )
+            } else {
+              parts.push(
+                `[SO'NGGI_YANGILIK_XULOSASI — ${matchedNews.source || 'Kun.uz'}]\n${matchedNews.title}\n${matchedNews.summary}\n[/SO'NGGI_YANGILIK_XULOSASI]`,
+              )
+            }
+            verifiedOutcome = true
+          }
+          const gRes = gOut.status === 'fulfilled' ? gOut.value : null
+          if (gRes?.ok && gRes?.verified && gRes.data?.facts?.length) {
+            parts.push(formatKnowledgeContextBlock(gRes.data))
+            invokedTools.push('web_search_knowledge')
+            verifiedOutcome = true
+            onEvent?.({ type: 'tool', name: 'web_search_knowledge' })
+          }
+          if (parts.length > 0) {
+            parts.push(
+              "Ko'rsatma: Faqat yuqoridagi tasdiqlangan ma'lumotlar asosida aniq va tabiiy o'zbek tilida javob bering, manbani ko'rsating. Agar savolning biror sababi maqolada to'liq aytilmagan bo'lsa, mavjud tasdiqlangan tafsilotlarni aytib, qaysi qismi hali rasman tasdiqlanmaganini halol yozing — HECH NARSANI TO'QIMANG.",
+            )
+            const baseBlock = parts.join('\n\n')
+            this.memory.setProjectContext?.('lastGroundedContext', {
+              query: searchQ,
+              block: baseBlock,
+              at: Date.now(),
+            })
+            groundedBlock = styleDirective ? `${baseBlock}\n\n${styleDirective}` : baseBlock
+          } else if (styleDirective) {
+            groundedBlock = styleDirective
+          }
+        } else if (styleDirective) {
+          groundedBlock = styleDirective
         }
         for (let step = 0; step < this.maxSteps; step++) {
         if (signal?.aborted) {
